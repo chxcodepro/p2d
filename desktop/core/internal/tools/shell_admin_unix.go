@@ -16,14 +16,14 @@ func shQuote(s string) string {
 }
 
 // shellExecAdmin 以 root 执行：已配置免密 sudo 时直接用 sudo -n，否则用 pkexec 弹出图形密码框（麒麟等桌面自带）。
-func shellExecAdmin(ctx context.Context, command, cwd string, timeout time.Duration) (*Result, error) {
+func shellExecAdmin(ctx context.Context, command, cwd string, timeout, wait time.Duration) (*Result, error) {
 	script := "cd " + shQuote(cwd) + " && " + command
 	if exec.Command("sudo", "-n", "true").Run() == nil {
-		return runCommand(ctx, exec.Command("sudo", "-n", "bash", "-c", script), cwd, timeout, "（以 root 身份执行：sudo）\n"), nil
+		return runCommand(ctx, exec.Command("sudo", "-n", "bash", "-c", script), command, cwd, timeout, wait, "（以 root 身份执行：sudo）\n"), nil
 	}
 	if p, err := exec.LookPath("pkexec"); err == nil && (os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "") {
 		// pkexec 会清空环境变量，工作目录也会变成 /root，所以在脚本里先 cd
-		res := runCommand(ctx, exec.Command(p, "bash", "-c", script), cwd, timeout, "（已在电脑上弹出 pkexec 授权框，以 root 身份执行）\n")
+		res := runCommand(ctx, exec.Command(p, "bash", "-c", script), command, cwd, timeout, wait, "（已在电脑上弹出 pkexec 授权框，以 root 身份执行）\n")
 		if t := firstText(res); strings.Contains(t, "退出码：126") || strings.Contains(t, "退出码：127") {
 			res.Content[0].Text = t + "\n提示：退出码 126/127 通常表示用户取消了授权或电脑上没有运行授权代理（polkit agent）。"
 		}

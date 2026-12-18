@@ -242,6 +242,7 @@ func main() {
 	cancel()
 	srv.DisconnectAll()
 	srv.StopAllMCP()
+	tools.StopJobs()
 	if mgr != nil {
 		mgr.RemoveReverses()
 	}

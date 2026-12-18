@@ -106,7 +106,7 @@ iOS 没有 adb，也没有给 App 用的 USB 接口，电脑和 iPhone 之间经
 | `standard` | 只读类 + `fs_write`、`fs_edit`、`input_mouse`、`input_keyboard`、`ui_act`、`window_activate` |
 | `full` | 全部，包括 `shell_exec`、`fs_delete` |
 
-四个开关再按类别收紧：`shell` → `shell_exec`；`fs` → `fs_*` 和 `doc_read`；`screen` → `screen_capture`、`ui_tree`；`input` → `input_*`、`ui_act`、`window_activate`。
+四个开关再按类别收紧：`shell` → `shell_exec`、`shell_job`；`fs` → `fs_*` 和 `doc_read`；`screen` → `screen_capture`、`ui_tree`；`input` → `input_*`、`ui_act`、`window_activate`。
 
 连接建立后、收到 `p2d/setPermissions` 之前，默认 `readonly`。手机端应在 `initialize` 之后立即发送一次，用户修改设置时再次发送。
 
@@ -117,7 +117,8 @@ iOS 没有 adb，也没有给 App 用的 USB 接口，电脑和 iPhone 之间经
 | 工具 | 参数 | 说明 |
 |---|---|---|
 | `sys_info` | — | 主机名、系统、架构、用户、是否管理员（`admin`）、主目录、显示器列表 |
-| `shell_exec` | `command`，`cwd?`，`timeout_sec?`（默认 60，最大 600），`admin?` | Windows 用 `cmd /C`，Linux 用 `bash -c`（没有 bash 时用 `sh -c`）。GBK 输出自动转为 UTF-8，输出超过 100 KB 时截断。`admin: true` 时以管理员 / root 执行：Windows 弹出 UAC 授权框（命令写进临时批处理，输出重定向到文件后读回）；Linux 有免密 sudo 时用 `sudo -n`，否则用 `pkexec` 弹出密码框。已是管理员时直接执行 |
+| `shell_exec` | `command`，`cwd?`，`timeout_sec?`（命令最长运行时间，默认 300，最大 1800），`wait_sec?`（这次最多等多久，默认 20），`admin?` | Windows 用 `cmd /C`，Linux 用 `bash -c`（没有 bash 时用 `sh -c`）。标准输入为空设备。GBK 输出自动转为 UTF-8，输出超过 100 KB 时截断。不会一直等到超时：等满 `wait_sec` 还没结束、进程树里出现可见窗口（Windows，没用 `start` 启动的窗口程序、凭据框、安装向导）、或输出停在像提示符的地方（`[Y/N]`、`密码:`、结尾是 `?`/`:` 且没有换行）2 秒不动时，返回目前的输出和后台编号 `#N`，命令转到后台继续运行，用 `shell_job` 等待或结束；后台命令仍按 `timeout_sec` 结束，打开了窗口的不自动结束，电脑端服务退出时一起结束。`admin: true` 时以管理员 / root 执行：Windows 弹出 UAC 授权框（命令写进临时批处理，输出重定向到文件后读回）；Linux 有免密 sudo 时用 `sudo -n`，否则用 `pkexec` 弹出密码框。已是管理员时直接执行 |
+| `shell_job` | `action?`（`wait` 默认 / `kill` / `list`），`id`（后台编号），`wait_sec?`（默认 30，最大 600） | 转到后台的命令：`wait` 等它结束或有进展（窗口、等输入），只返回上次之后的新输出；结束时返回退出码，结果取过后从表里去掉；`kill` 结束整个进程树（管理员命令只能结束提权的 cmd）；`list` 列出后台命令。最多保留 20 个，结束后没取结果的保留 1 小时 |
 | `fs_list` | `path`（Windows 下传空字符串列出盘符），`show_hidden?` | 列出目录 |
 | `fs_read` | `path`，`offset?`（起始行，从 1 开始），`limit?`（默认 500 行） | 自动识别 UTF-8 / GBK；拒绝读取二进制文件 |
 | `fs_write` | `path`，`content`，`encoding?`（`utf-8` / `gbk`） | 自动创建上级目录 |

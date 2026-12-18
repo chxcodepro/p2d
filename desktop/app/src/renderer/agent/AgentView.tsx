@@ -63,6 +63,7 @@ import {
   type Attachment,
   type ChoiceItem,
   type Step,
+  type SubStep,
   type UiAttachment,
   type UiItem,
 } from './conversation';
@@ -455,16 +456,23 @@ function Steps({ steps: all, image }: { steps: Step[]; image?: { data: string; m
   const running = steps.some((s) => s.status === 'running');
   const failed = steps.filter((s) => s.status === 'error').length;
   const expanded = open ?? running;
-  const current = steps.find((s) => s.status === 'running');
+  const runningSteps = steps.filter((s) => s.status === 'running');
+  const headline = (): string => {
+    // 同一轮里几个子代理（或几台电脑）同时在做
+    if (runningSteps.length > 1) return `正在同时执行 ${runningSteps.length} 个操作`;
+    const c = runningSteps[0];
+    const label = TOOL_LABEL[c.name] ?? c.name;
+    const base = `正在${label}${c.summary && c.summary !== label ? `：${c.summary}` : ''}`;
+    const child = c.sub?.filter((x) => x.status === 'running').pop();
+    return child ? `${base} · ${TOOL_LABEL[child.name] ?? child.name}` : base;
+  };
   return (
     <div className="text-[13px]">
       {steps.length ? (
         <button className="flex max-w-full items-center gap-1.5 text-muted-foreground hover:text-foreground" onClick={() => setOpen(!expanded)}>
           {running ? <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" /> : <ListChecks className="h-3.5 w-3.5 shrink-0" />}
           <span className="truncate">
-            {running && current
-              ? `正在${TOOL_LABEL[current.name] ?? current.name}${current.summary && current.summary !== TOOL_LABEL[current.name] ? `：${current.summary}` : ''}`
-              : `执行了 ${steps.length} 个操作`}
+            {running ? headline() : `执行了 ${steps.length} 个操作`}
           </span>
           {failed && !running ? <span className="shrink-0 text-destructive">（{failed} 个没成功）</span> : null}
           {expanded ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
@@ -487,6 +495,9 @@ function Steps({ steps: all, image }: { steps: Step[]; image?: { data: string; m
                   {s.summary === (TOOL_LABEL[s.name] ?? s.name) ? '' : s.summary}
                 </span>
               </button>
+              {s.sub?.length && (s.status === 'running' || detail === s.id) ? (
+                <SubSteps steps={s.sub} all={detail === s.id} />
+              ) : null}
               {detail === s.id && s.result ? (
                 <div className={cn('mb-1 select-text whitespace-pre-wrap break-all pl-[22px] text-xs', s.status === 'error' ? 'text-destructive' : 'text-muted-foreground')}>
                   {s.result}
@@ -957,9 +968,43 @@ function Reasoning({ text }: { text: string }) {
   );
 }
 
+/** 子代理执行的步骤：缩进显示在「子代理」那一步下面；运行中只显示最近几步，点开那一步看全部 */
+const SUB_RECENT = 5;
+function SubSteps({ steps, all }: { steps: SubStep[]; all: boolean }) {
+  const shown = all ? steps : steps.slice(-SUB_RECENT);
+  const hidden = steps.length - shown.length;
+  return (
+    <div className="mb-1 ml-[7px] space-y-px border-l border-dashed border-border pl-3 pt-0.5">
+      {hidden > 0 ? <div className="text-[11px] text-muted-foreground/70">前面还有 {hidden} 步</div> : null}
+      {shown.map((c) => {
+        const label = TOOL_LABEL[c.name] ?? c.name;
+        return (
+          <div key={c.id} className="flex min-w-0 items-center gap-1.5 text-xs">
+            {c.status === 'running' ? (
+              <Loader2 className="h-3 w-3 shrink-0 animate-spin text-primary" />
+            ) : c.status === 'ok' ? (
+              <Check className="h-3 w-3 shrink-0 text-muted-foreground/70" />
+            ) : (
+              <XCircle className="h-3 w-3 shrink-0 text-destructive" />
+            )}
+            <span className="shrink-0 text-foreground/70">{label}</span>
+            <span className={cn('min-w-0 flex-1 truncate text-muted-foreground', MONO.has(c.name) && 'font-mono', c.status === 'error' && 'text-destructive')}>
+              {c.summary === label ? '' : c.summary}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 const TOOL_LABEL: Record<string, string> = {
   sys_info: '系统信息',
   shell_exec: '执行命令',
+  shell_job: '后台命令',
+  subagent: '子代理',
+  clipboard_read: '读剪贴板',
+  clipboard_write: '写剪贴板',
   fs_list: '列目录',
   fs_read: '读文件',
   fs_write: '写文件',

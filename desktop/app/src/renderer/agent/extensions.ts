@@ -385,6 +385,8 @@ async function runSkill(id: string, script: string, args: string, opts: { cwd?: 
       command,
       cwd: opts.cwd || dir,
       timeout_sec: opts.timeoutSec ?? 120,
+      // Skill 脚本按说明会自己结束，等到结束再返回（不转到后台）
+      wait_sec: opts.timeoutSec ?? 120,
       admin: opts.admin === true,
     }))) as ToolResult;
     return { ...r, content: [{ type: 'text', text: `［Skill 目录：${dir}］\n$ ${command}` }, ...r.content] };

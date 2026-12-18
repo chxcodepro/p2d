@@ -23,6 +23,21 @@ export interface Step {
   summary: string;
   status: StepStatus;
   result?: string;
+  /** 子代理执行的步骤（subagent 这一步才有） */
+  sub?: SubStep[];
+}
+
+export interface SubStep {
+  id: string;
+  name: string;
+  summary: string;
+  status: StepStatus;
+}
+
+/** 子代理的步骤更新：同一个 id 的替换，新的追加 */
+export function mergeSubStep(list: SubStep[] | undefined, step: SubStep): SubStep[] {
+  const cur = list ?? [];
+  return cur.some((s) => s.id === step.id) ? cur.map((s) => (s.id === step.id ? step : s)) : [...cur, step];
 }
 
 export interface ChoiceItem {
@@ -425,6 +440,14 @@ function applyEvent(e: AgentEvent): void {
           break;
         }
         break;
+      case 'sub_step':
+        for (let i = out.length - 1; i >= 0; i--) {
+          const it = out[i];
+          if (it.kind !== 'steps' || !it.steps.some((s) => s.id === e.parentId)) continue;
+          out[i] = { ...it, steps: it.steps.map((s) => (s.id === e.parentId ? { ...s, sub: mergeSubStep(s.sub, e.step) } : s)) };
+          break;
+        }
+        break;
       case 'notice':
         out.push({ kind: 'notice', id: uid('n'), text: e.text, tone: 'info' });
         break;
@@ -580,8 +603,9 @@ async function runTurn(model: ResolvedModel, makeUser: (m: ResolvedModel) => Cha
           }),
         onEvent: (e) => {
           if (e.type === 'usage') {
+            // 子代理的请求只计入用量，不是这个对话的上下文长度
             convStore.set((st) => ({
-              stats: toStats(model.llm.model, model.contextWindow, e.stats),
+              ...(e.sub ? {} : { stats: toStats(model.llm.model, model.contextWindow, e.stats) }),
               totalTokens: st.totalTokens + e.stats.promptTokens + e.stats.completionTokens,
             }));
             return;

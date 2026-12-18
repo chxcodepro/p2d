@@ -12,7 +12,7 @@ import { Card } from '@/components/ui/card';
 import { ChoiceCard } from '@/components/agent/choice-card';
 import { Icon } from '@/components/ui/icon';
 import { Text } from '@/components/ui/text';
-import type { Step, UiAttachment, UiItem } from '@/agent/conversations';
+import type { Step, SubStep, UiAttachment, UiItem } from '@/agent/conversations';
 import { cn } from '@/lib/utils';
 
 /** 附件下方的小字：上传进度或出错原因。存好后的提示显示在对话面板中间（conversationStore.toast），这里只显示大小 */
@@ -119,6 +119,19 @@ function StepIcon({ status }: { status: Step['status'] }) {
   return <Icon as={Check} size={14} className="text-success-foreground" />;
 }
 
+/** 子代理（subagent 这一步）的进度：运行中显示正在做的那步，做完显示一共几步 */
+function SubLine({ sub, running }: { sub: SubStep[]; running: boolean }) {
+  const cur = running ? ([...sub].reverse().find((x) => x.status === 'running') ?? sub[sub.length - 1]) : null;
+  const failed = sub.filter((x) => x.status === 'error').length;
+  return (
+    <Text numberOfLines={1} className="pb-1 pl-[22px] text-[11px] text-muted-foreground">
+      {cur
+        ? `↳ 第 ${sub.length} 步 · ${cur.name} ${cur.summary}`
+        : `↳ 子代理执行了 ${sub.length} 步${failed ? `（${failed} 步失败）` : ''}`}
+    </Text>
+  );
+}
+
 export function StepsCard({ steps, image }: { steps: Step[]; image?: { data: string; mimeType: string } }) {
   const running = steps.some((s) => s.status === 'running');
   const [open, setOpen] = useState(true);
@@ -141,22 +154,24 @@ export function StepsCard({ steps, image }: { steps: Step[]; image?: { data: str
           {open ? (
             <Animated.View entering={FadeIn.duration(180)} exiting={FadeOut.duration(100)}>
               {steps.map((s) => (
-                <Animated.View
-                  key={s.id}
-                  entering={FadeIn.duration(200)}
-                  style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 4 }}
-                >
-                  <StepIcon status={s.status} />
-                  <View className="rounded bg-muted px-1.5 py-0.5">
-                    <Text className="font-mono text-[11px]">{s.name}</Text>
-                  </View>
-                  <Text
-                    numberOfLines={1}
-                    className={cn('flex-1 text-xs text-muted-foreground', s.status === 'error' && 'text-destructive')}
+                <View key={s.id}>
+                  <Animated.View
+                    entering={FadeIn.duration(200)}
+                    style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 4 }}
                   >
-                    {s.status === 'error' && s.result ? s.result : s.summary}
-                  </Text>
-                </Animated.View>
+                    <StepIcon status={s.status} />
+                    <View className="rounded bg-muted px-1.5 py-0.5">
+                      <Text className="font-mono text-[11px]">{s.name}</Text>
+                    </View>
+                    <Text
+                      numberOfLines={1}
+                      className={cn('flex-1 text-xs text-muted-foreground', s.status === 'error' && 'text-destructive')}
+                    >
+                      {s.status === 'error' && s.result ? s.result : s.summary}
+                    </Text>
+                  </Animated.View>
+                  {s.sub?.length ? <SubLine sub={s.sub} running={s.status === 'running'} /> : null}
+                </View>
               ))}
             </Animated.View>
           ) : null}

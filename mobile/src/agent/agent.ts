@@ -32,8 +32,10 @@ export type AgentEvent =
       image?: { data: string; mimeType: string };
     }
   | { type: 'notice'; text: string }
-  /** 每次请求模型后的用量与速度 */
-  | { type: 'usage'; stats: UsageStats };
+  /** 每次请求模型后的用量与速度；sub 为子代理的请求（只计入用量，不是当前对话的上下文长度） */
+  | { type: 'usage'; stats: UsageStats; sub?: boolean }
+  /** 子代理（parentId 是主代理里那次 subagent 调用的 id）执行的步骤 */
+  | { type: 'sub_step'; parentId: string; step: { id: string; name: string; summary: string; status: 'running' | 'ok' | 'error' } };
 
 export interface AgentOptions {
   llm: LlmConfig;
@@ -62,7 +64,69 @@ export interface AgentOptions {
    */
   describeImage?: (data: string, mimeType: string, context?: string) => Promise<string | null>;
   onEvent?: (e: AgentEvent) => void;
+  /** 能不能用子代理（subagent 工具），默认能；子代理自己不能再开子代理 */
+  subagents?: boolean;
 }
+
+/** 子代理工具名 */
+export const SUBAGENT_TOOL = 'subagent';
+/**
+ * 子代理不能用的工具：问用户（子代理在后台跑，用户看不到它的上下文）、定时任务和管理扩展（改设置的事留给主代理）、
+ * 动键鼠和操作界面（电脑只有一套键鼠，几个子代理同时动会打架，界面操作由主代理自己做）、不能再开子代理。
+ */
+export const SUBAGENT_BLOCKED = new Set([
+  SUBAGENT_TOOL,
+  'ask_user',
+  'schedule_create',
+  'schedule_update',
+  'schedule_delete',
+  'ext_add_mcp',
+  'ext_install_skill',
+  'ext_create_skill',
+  'ext_toggle',
+  'ext_remove',
+  'input_mouse',
+  'input_keyboard',
+  'ui_act',
+  'window_activate',
+  'clipboard_write',
+]);
+/** 子代理最多执行多少步、同时最多几个 */
+export const SUBAGENT_MAX_STEPS = 30;
+export const SUBAGENT_PARALLEL = 4;
+
+const SUBAGENT_SPEC: ToolSpec = {
+  type: 'function',
+  function: {
+    name: SUBAGENT_TOOL,
+    description:
+      '把一个独立的子任务交给子代理：子代理从零开始（看不到当前对话），能用命令、文件、联网搜索、读网页等工具，做完只把总结报告交回来，中间的大量输出不占你的上下文。' +
+      '适合：查资料、读很多文件或日志、排查某一个方向的问题、几件互不依赖的事（同一轮发出多个 subagent 会同时执行，最多 4 个）。' +
+      '子代理不能问用户、不能动鼠标键盘和操作界面（这些你自己做）、不能再开子代理。一两步就能做完的事自己做，不要用子代理。',
+    parameters: {
+      type: 'object',
+      properties: {
+        description: { type: 'string', description: '子任务的简短名称（4～12 个字），显示给用户看，如「查网卡驱动」「统计大文件」' },
+        prompt: {
+          type: 'string',
+          description:
+            '交给子代理的完整任务说明。子代理看不到当前对话，要写清楚：背景（电脑和系统情况、已经知道的信息）、要做什么、做到什么程度就停、最后要汇报什么（路径、版本号、数值、链接、结论）。',
+        },
+      },
+      required: ['description', 'prompt'],
+    },
+  },
+};
+
+const SUBAGENT_PROMPT = [
+  '',
+  '你现在是子代理：主代理把下面的子任务交给你在后台完成。你看不到用户和主代理的对话，不能问用户，不能动鼠标键盘、不能操作界面（相关工具已去掉，上面提到的也不能用）。',
+  '直接用工具完成任务；遇到需要用户决定的事、需要操作界面的事或者做不到的事，不要硬做，在报告里说明。',
+  '完成后用简体中文给出简洁的报告：做了什么、结果和结论、关键数据（路径、版本、数值、链接）。不要贴大段原始输出，不要用 p2d-ui 卡片。',
+].join('\n');
+
+/** 同一个操作连续几次得到同样的结果时，提醒模型换方法（参考 OpenHands 的卡住检测） */
+const REPEAT_LIMIT = 3;
 
 const OLD_IMAGE_TEXT = '[较早的截图已省略]';
 const NO_VISION_TEXT = '[图片：当前模型无法识别图片]';
@@ -122,6 +186,8 @@ export function buildSystemPrompt(
       '- 直接使用工具完成任务，不要只给建议。每一步只做必要的操作，根据结果再决定下一步。',
       '- 不了解电脑环境时先调用 sys_info（可获得桌面路径、显示器等信息）。',
       '- 文件：使用绝对路径；修改已有文件优先用 fs_edit；fs_delete 会把文件移到回收站。',
+      '- 命令没执行完就返回、结果里有「后台编号 #N」时（等得久、打开了窗口或停在等输入），按结果里的提示用 shell_job 等待或结束它，不要把同一条命令再执行一遍。',
+      '- 要查很多资料、读很多文件或日志，或者有几件互不依赖的事时，可以用 subagent 交给子代理（同一轮发出多个会同时做），子代理只把结论交回来；一两步能做完的事自己做。',
     );
     const linuxCmd = '使用 bash 语法。需要 root 的命令设置 shell_exec 的 admin: true（不要写 sudo），电脑上会弹出密码框，提醒用户在电脑上输入密码。';
     const winCmd =
@@ -246,6 +312,13 @@ export function summarizeArgs(name: string, args: Record<string, unknown>): stri
   switch (name) {
     case 'shell_exec':
       return args.admin ? `[管理员] ${s(args.command)}` : s(args.command);
+    case 'shell_job': {
+      const act = s(args.action) || 'wait';
+      if (act === 'list') return '后台命令列表';
+      return `${act === 'kill' ? '结束' : '等待'}后台命令 #${s(args.id)}`;
+    }
+    case SUBAGENT_TOOL:
+      return s(args.description) || s(args.prompt).slice(0, 40);
     case 'input_mouse': {
       const kind = args.coords === 'screenshot' ? ' 截图坐标' : args.coords === 'relative' ? ' 相对位置' : '';
       const pos = args.x !== undefined ? ` (${args.x}, ${args.y})${kind}` : '';
@@ -312,6 +385,8 @@ export function summarizeArgs(name: string, args: Record<string, unknown>): stri
 
 /** 给界面显示的结果摘要 */
 function summarizeResult(name: string, text: string): string {
+  // 子代理的报告：电脑端点开那一步能看到
+  if (name === SUBAGENT_TOOL) return text.trim().slice(0, 1500);
   if (name === 'sys_info') {
     try {
       const j = JSON.parse(text);
@@ -386,6 +461,85 @@ class AbortedError extends Error {
   }
 }
 
+const toolText = (text: string, isError = false): ToolResult => ({ content: [{ type: 'text', text }], isError });
+
+/** 消息里的文字（多段内容时只取文字部分） */
+function messageText(m: ChatMessage | undefined): string {
+  if (!m) return '';
+  if (typeof m.content === 'string') return m.content;
+  if (Array.isArray(m.content)) return m.content.map((p) => (p.type === 'text' ? p.text : '')).join('');
+  return '';
+}
+
+/**
+ * 运行子代理：从零开始的对话（只有任务说明），工具去掉 SUBAGENT_BLOCKED，最多 SUBAGENT_MAX_STEPS 步；
+ * 步数用完还没给报告时再给一次机会，要它根据已有结果写报告。只把最后的报告交回主代理。
+ */
+async function runSubagent(callId: string, args: Record<string, unknown>, opts: AgentOptions): Promise<ToolResult> {
+  const desc = typeof args.description === 'string' ? args.description.trim() : '';
+  const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+  if (!prompt) return toolText('需要 prompt：交给子代理的完整任务说明', true);
+  const parent = opts.tools!;
+  const tools: AgentTools = {
+    list: () => parent.list().filter((t) => !SUBAGENT_BLOCKED.has(t.name)),
+    call: (name, a, signal) =>
+      SUBAGENT_BLOCKED.has(name)
+        ? Promise.resolve(toolText(`子代理不能用 ${name}，这件事在报告里说明，交给主代理`, true))
+        : parent.call(name, a, signal),
+    group: parent.group ? (name, a) => parent.group!(name, a) : undefined,
+  };
+  const base = (canSee: boolean) =>
+    opts.systemPrompt ? opts.systemPrompt(canSee) : buildSystemPrompt({ ...opts, tools, supportsVision: canSee });
+  const started = Date.now();
+  const summaries = new Map<string, string>();
+  let steps = 0;
+  const childOpts: AgentOptions = {
+    ...opts,
+    tools,
+    subagents: false,
+    maxSteps: SUBAGENT_MAX_STEPS,
+    systemPrompt: (canSee) => `${base(canSee)}\n${SUBAGENT_PROMPT}`,
+    onEvent: (e) => {
+      if (e.type === 'usage') {
+        opts.onEvent?.({ type: 'usage', stats: e.stats, sub: true });
+      } else if (e.type === 'tool_start') {
+        steps++;
+        summaries.set(e.id, e.summary);
+        opts.onEvent?.({ type: 'sub_step', parentId: callId, step: { id: e.id, name: e.name, summary: e.summary, status: 'running' } });
+      } else if (e.type === 'tool_end') {
+        const summary = e.isError ? e.summary : (summaries.get(e.id) ?? e.summary);
+        opts.onEvent?.({
+          type: 'sub_step',
+          parentId: callId,
+          step: { id: e.id, name: e.name, summary, status: e.isError ? 'error' : 'ok' },
+        });
+      }
+    },
+  };
+  const history: ChatMessage[] = [{ role: 'user', content: prompt }];
+  let r = await runAgent(history, childOpts);
+  let added = r.added;
+  if (r.error) {
+    if (r.error.name === 'AbortError' || opts.signal?.aborted) throw new AbortedError();
+  } else if (added[added.length - 1]?.role !== 'assistant') {
+    // 步数用完了（最后是工具结果）：再请求一次，要它根据目前的结果写报告
+    const more = await runAgent(
+      [...history, ...added, { role: 'user', content: '步数已经用完。不要再调用工具，根据目前得到的结果写报告：完成了什么、还差什么。' }],
+      { ...childOpts, maxSteps: 1 },
+    );
+    if (more.error && (more.error.name === 'AbortError' || opts.signal?.aborted)) throw new AbortedError();
+    added = [...added, ...more.added];
+    r = more;
+  }
+  const report = messageText([...added].reverse().find((m) => m.role === 'assistant' && messageText(m).trim())).trim();
+  const secs = Math.round((Date.now() - started) / 1000);
+  const head = `子代理「${desc || '子任务'}」${r.error ? '出错停止' : '完成'}（${steps} 步，用时 ${secs} 秒）。`;
+  if (report) return toolText(`${head}报告：\n${report}${r.error ? `\n（出错：${r.error.message}）` : ''}`);
+  const lastTool = [...added].reverse().find((m) => m.role === 'tool');
+  const tail = messageText(lastTool).slice(0, 2000);
+  return toolText(`${head}没有给出报告${r.error ? `，出错：${r.error.message}` : ''}。${tail ? `最后一步的结果：\n${tail}` : ''}`, true);
+}
+
 /**
  * 运行 Agent。history 为完整对话（含刚发出的用户消息，不含系统提示）。
  * 返回本次新增的消息（助手消息、工具结果、截图消息），即使中途停止或出错，返回的消息也保持合法顺序。
@@ -395,8 +549,43 @@ export async function runAgent(history: ChatMessage[], opts: AgentOptions): Prom
   const emit = (e: AgentEvent) => opts.onEvent?.(e);
   const maxSteps = opts.maxSteps ?? 40;
   const useTools = !!opts.tools && opts.supportsTools;
+  const useSubagents = useTools && opts.subagents !== false;
   // 模型实际不支持图片时（接口返回 400），本次运行改为不带图片
   let visionOk = true;
+  // 同一个操作（工具 + 参数）上次的结果和连续得到同样结果的次数
+  const seen = new Map<string, { result: string; count: number }>();
+  // 同时运行的子代理不超过 SUBAGENT_PARALLEL 个
+  let subActive = 0;
+  const subQueue: (() => void)[] = [];
+  const subAcquire = async () => {
+    if (subActive < SUBAGENT_PARALLEL) {
+      subActive++;
+      return;
+    }
+    await new Promise<void>((r) => subQueue.push(r)); // 名额由 subRelease 直接转过来
+  };
+  const subRelease = () => {
+    const next = subQueue.shift();
+    if (next) next();
+    else subActive--;
+  };
+  // 这次运行里转到后台、还没结束的命令（电脑名 → 后台编号）：用户点停止时一并结束。打开了窗口的程序不算（那是用户要用的）
+  const jobs = new Map<string, { pc?: string; id: number }>();
+  const trackJob = (text: string, args: Record<string, unknown>) => {
+    const pc = typeof args.pc === 'string' ? args.pc : undefined;
+    const m = text.match(/后台编号 #(\d+)/) ?? text.match(/后台命令 #(\d+) 已结束/);
+    if (!m) return;
+    const id = Number(m[1]);
+    const key = `${pc ?? ''}#${id}`;
+    if (/后台命令 #\d+ 已结束|打开了窗口/.test(text)) jobs.delete(key);
+    else jobs.set(key, { pc, id });
+  };
+  const killJobs = () => {
+    for (const { pc, id } of jobs.values()) {
+      void opts.tools?.call('shell_job', { action: 'kill', id, ...(pc ? { pc } : {}) }).catch(() => undefined);
+    }
+    jobs.clear();
+  };
 
   try {
     for (let step = 0; ; step++) {
@@ -407,6 +596,7 @@ export async function runAgent(history: ChatMessage[], opts: AgentOptions): Prom
       }
       // 每一步重新取工具和系统提示词：本次运行中刚安装的 MCP / Skill 下一步就能用
       const tools = useTools ? toToolSpecs(opts.tools!.list()) : undefined;
+      if (tools && useSubagents) tools.push(SUBAGENT_SPEC);
       // 模型实际不接受图片时，提示词和截图处理都按「看不到图片」来（改用文字识别）
       const canSee = opts.supportsVision && visionOk;
       const system: ChatMessage = {
@@ -483,13 +673,24 @@ export async function runAgent(history: ChatMessage[], opts: AgentOptions): Prom
             : args;
         let result: ToolResult;
         try {
-          result = await opts.tools.call(name, callArgs, opts.signal);
+          if (name === SUBAGENT_TOOL && useSubagents) {
+            await subAcquire();
+            try {
+              result = await runSubagent(call.id, args, opts);
+            } finally {
+              subRelease();
+            }
+          } else {
+            result = await opts.tools.call(name, callArgs, opts.signal);
+          }
         } catch (e) {
+          if (opts.signal?.aborted) throw new AbortedError();
           result = { content: [{ type: 'text', text: `调用失败：${(e as Error).message}` }], isError: true };
         }
         const texts = result.content.filter((c): c is Extract<ToolContent, { type: 'text' }> => c.type === 'text').map((c) => c.text);
         const imgs = result.content.filter((c): c is Extract<ToolContent, { type: 'image' }> => c.type === 'image');
         let text = texts.join('\n');
+        if (name === 'shell_exec' || name === 'shell_job' || name === 'skill_run') trackJob(text, args);
         const toModel: { data: string; mimeType: string }[] = [];
 
         for (const img of imgs) {
@@ -510,6 +711,17 @@ export async function runAgent(history: ChatMessage[], opts: AgentOptions): Prom
         }
         // 换成文字识别时，识别结果里给的已经是屏幕坐标：去掉「按截图坐标点击」的说明，免得模型混用两种坐标
         if (imgs.length && !toModel.length) text = text.replace(/\n?点击截图上的位置：[^\n]*/, '');
+        // 同一个操作连续几次得到同样的结果：模型在原地打转，提醒它换方法（截图的文字一样但图片可能不同，不算）
+        if (name !== 'screen_capture' && name !== SUBAGENT_TOOL) {
+          const sig = `${name}\u0000${JSON.stringify(args)}`;
+          const prev = seen.get(sig);
+          const count = prev && prev.result === text ? prev.count + 1 : 1;
+          seen.set(sig, { result: text, count });
+          if (count >= REPEAT_LIMIT) {
+            const ask = opts.tools.list().some((t) => t.name === 'ask_user');
+            text += `\n（提醒：这个操作已经连续 ${count} 次得到同样的结果，再重复也不会变。换一种方法；实在不行就停下来说明卡在哪里${ask ? '，或者用 ask_user 问用户' : ''}。）`;
+          }
+        }
         done[i] = { text, imgs: toModel, isError: !!result.isError };
         emit({
           type: 'tool_end',
@@ -523,7 +735,13 @@ export async function runAgent(history: ChatMessage[], opts: AgentOptions): Prom
 
       const groups = new Map<string, number[]>();
       parsed.forEach((p, i) => {
-        const key = p.parseError || !opts.tools?.group ? 'main' : opts.tools.group(p.name, p.args);
+        // 子代理各自一组（同时执行，由 subAcquire 限制个数）
+        const key =
+          p.name === SUBAGENT_TOOL && !p.parseError
+            ? `${SUBAGENT_TOOL}:${i}`
+            : p.parseError || !opts.tools?.group
+              ? 'main'
+              : opts.tools.group(p.name, p.args);
         groups.set(key, [...(groups.get(key) ?? []), i]);
       });
       await Promise.all(
@@ -574,6 +792,7 @@ export async function runAgent(history: ChatMessage[], opts: AgentOptions): Prom
     }
     const err = e as Error;
     const aborted = err?.name === 'AbortError' || opts.signal?.aborted;
+    if (aborted) killJobs();
     return { added, error: aborted ? new AbortedError() : err };
   }
 }

@@ -287,7 +287,11 @@ describe('agent', () => {
     const second = s.requests[1];
     assert.equal(second.messages[0].role, 'system');
     assert.match(second.messages[0].content, /DESKTOP-01/);
-    assert.equal(second.tools.length, 2);
+    // 两个电脑工具 + 子代理
+    assert.deepEqual(
+      second.tools.map((t: any) => t.function.name),
+      ['screen_capture', 'shell_exec', 'subagent'],
+    );
     const imgMsg = second.messages[second.messages.length - 1];
     assert.equal(imgMsg.content[1].image_url.url, `data:image/jpeg;base64,${PNG}`);
 
@@ -568,5 +572,226 @@ describe('agent 多台电脑', () => {
     assert.match(p, /命令：使用 zsh 语法.*open -a/);
     assert.match(p, /networksetup/);
     assert.doesNotMatch(p, /cmd 语法|pnputil/);
+  });
+});
+
+describe('agent 子代理', () => {
+  const SUB_MARK = '你现在是子代理';
+  const isChild = (body: any) => String(body.messages[0].content).includes(SUB_MARK);
+  const childTask = (body: any) => String(body.messages[1].content);
+  const withExtra = (log: string[] = []): AgentTools => {
+    const base = fakeTools(log);
+    return {
+      list: () => [
+        ...base.list(),
+        { name: 'ask_user', description: '问用户', inputSchema: { type: 'object', properties: {} } },
+        { name: 'input_mouse', description: '鼠标', inputSchema: { type: 'object', properties: {} } },
+      ],
+      call: base.call,
+    };
+  };
+
+  it('子代理从零开始、工具受限，只把报告交回主代理；界面收到子步骤和子代理用量', async () => {
+    const s = await startFakeLlm((body) => {
+      if (isChild(body)) {
+        const hasResult = body.messages.some((m: any) => m.role === 'tool');
+        return hasResult
+          ? { kind: 'text', text: 'C 盘根目录有 3 个文件' }
+          : { kind: 'tool', calls: [{ id: 'c1', name: 'shell_exec', args: { command: 'dir C:/' } }] };
+      }
+      const done = body.messages.some((m: any) => m.role === 'tool');
+      return done
+        ? { kind: 'text', text: '好了' }
+        : { kind: 'tool', calls: [{ id: 'm1', name: 'subagent', args: { description: '查文件', prompt: '列出 C 盘根目录' } }] };
+    });
+    servers.push(s);
+    const events: AgentEvent[] = [];
+    const log: string[] = [];
+    const r = await runAgent([{ role: 'user', content: '看看 C 盘' }], {
+      llm: { baseUrl: s.baseUrl, apiKey: 'k', model: 'm' },
+      fetch: nodeFetch,
+      supportsVision: true,
+      supportsTools: true,
+      tools: withExtra(log),
+      onEvent: (e) => events.push(e),
+    });
+    assert.equal(r.error, undefined);
+    // 主代理的工具里有 subagent
+    assert.ok(s.requests[0].tools.some((t: any) => t.function.name === 'subagent'));
+    const child = s.requests.find(isChild);
+    // 子代理看不到主对话，只有任务说明；工具去掉了 subagent、ask_user、input_mouse
+    assert.equal(child.messages.length, 2);
+    assert.equal(childTask(child), '列出 C 盘根目录');
+    const childTools = child.tools.map((t: any) => t.function.name);
+    assert.deepEqual(childTools.sort(), ['screen_capture', 'shell_exec']);
+    assert.deepEqual(log, ['shell_exec {"command":"dir C:/"}']);
+    // 主代理拿到的是报告，不是子代理的原始输出
+    const toolMsg = r.added.find((m) => m.role === 'tool');
+    assert.match(String(toolMsg?.content), /子代理「查文件」完成（1 步/);
+    assert.match(String(toolMsg?.content), /C 盘根目录有 3 个文件/);
+    assert.doesNotMatch(String(toolMsg?.content), /退出码/);
+    // 界面：子步骤挂在主代理那次调用下面；子代理的用量单独标出
+    const subs = events.filter((e) => e.type === 'sub_step');
+    assert.ok(subs.length === 2 && subs.every((e) => e.type === 'sub_step' && e.parentId === 'm1'));
+    assert.ok(events.some((e) => e.type === 'usage' && e.sub));
+    assert.ok(events.some((e) => e.type === 'usage' && !e.sub));
+  });
+
+  it('同一轮的几个子代理同时执行', async () => {
+    let active = 0;
+    let peak = 0;
+    const tools: AgentTools = {
+      list: () => [{ name: 'shell_exec', description: '执行命令', inputSchema: { type: 'object', properties: {} } }],
+      async call() {
+        active++;
+        peak = Math.max(peak, active);
+        await new Promise((r) => setTimeout(r, 150));
+        active--;
+        return { content: [{ type: 'text', text: 'ok' }] };
+      },
+    };
+    const s = await startFakeLlm((body) => {
+      if (isChild(body)) {
+        return body.messages.some((m: any) => m.role === 'tool')
+          ? { kind: 'text', text: `做完了：${childTask(body)}` }
+          : { kind: 'tool', calls: [{ id: 'c', name: 'shell_exec', args: { command: childTask(body) } }] };
+      }
+      return body.messages.some((m: any) => m.role === 'tool')
+        ? { kind: 'text', text: '都好了' }
+        : {
+            kind: 'tool',
+            calls: [1, 2, 3].map((n) => ({ id: `m${n}`, name: 'subagent', args: { description: `任务${n}`, prompt: `任务${n}` } })),
+          };
+    });
+    servers.push(s);
+    const r = await runAgent([{ role: 'user', content: '三件事一起做' }], {
+      llm: { baseUrl: s.baseUrl, apiKey: 'k', model: 'm' },
+      fetch: nodeFetch,
+      supportsVision: true,
+      supportsTools: true,
+      tools,
+    });
+    assert.equal(r.error, undefined);
+    assert.equal(peak, 3);
+    const results = r.added.filter((m) => m.role === 'tool').map((m) => String(m.content));
+    assert.equal(results.length, 3);
+    // 结果按调用顺序写回
+    results.forEach((t, i) => assert.match(t, new RegExp(`做完了：任务${i + 1}`)));
+  });
+
+  it('子代理不能用被禁的工具；步数用完时再要一次报告', async () => {
+    const s = await startFakeLlm((body) => {
+      if (isChild(body)) {
+        const last = body.messages[body.messages.length - 1];
+        if (last.role === 'user' && String(last.content).includes('步数已经用完')) return { kind: 'text', text: '只查到一半' };
+        return { kind: 'tool', calls: [{ id: `c${body.messages.length}`, name: 'ask_user', args: { question: '?' } }] };
+      }
+      return body.messages.some((m: any) => m.role === 'tool')
+        ? { kind: 'text', text: '好' }
+        : { kind: 'tool', calls: [{ id: 'm1', name: 'subagent', args: { description: '查', prompt: '查一下' } }] };
+    });
+    servers.push(s);
+    const r = await runAgent([{ role: 'user', content: '查' }], {
+      llm: { baseUrl: s.baseUrl, apiKey: 'k', model: 'm' },
+      fetch: nodeFetch,
+      supportsVision: true,
+      supportsTools: true,
+      tools: withExtra(),
+    });
+    assert.equal(r.error, undefined);
+    const childReplies = s.requests.filter(isChild);
+    const toolMsgs = childReplies[1].messages.filter((m: any) => m.role === 'tool');
+    assert.match(String(toolMsgs[0].content), /子代理不能用 ask_user/);
+    const report = String(r.added.find((m) => m.role === 'tool')?.content);
+    assert.match(report, /（30 步/);
+    assert.match(report, /只查到一半/);
+  });
+
+  it('subagents: false 时没有 subagent 工具', async () => {
+    const s = await startFakeLlm([{ kind: 'text', text: '好' }]);
+    servers.push(s);
+    await runAgent([{ role: 'user', content: 'hi' }], {
+      llm: { baseUrl: s.baseUrl, apiKey: 'k', model: 'm' },
+      fetch: nodeFetch,
+      supportsVision: true,
+      supportsTools: true,
+      tools: fakeTools(),
+      subagents: false,
+    });
+    assert.ok(!s.requests[0].tools.some((t: any) => t.function.name === 'subagent'));
+  });
+
+  it('同一个操作连续 3 次得到同样的结果时提醒换方法', async () => {
+    const call = { kind: 'tool' as const, calls: [{ id: 'x', name: 'shell_exec', args: { command: 'ping x' } }] };
+    const s = await startFakeLlm([call, call, call, { kind: 'text', text: '算了' }]);
+    servers.push(s);
+    const r = await runAgent([{ role: 'user', content: 'ping' }], {
+      llm: { baseUrl: s.baseUrl, apiKey: 'k', model: 'm' },
+      fetch: nodeFetch,
+      supportsVision: true,
+      supportsTools: true,
+      tools: withExtra(),
+      subagents: false,
+    });
+    const tools = r.added.filter((m) => m.role === 'tool').map((m) => String(m.content));
+    assert.doesNotMatch(tools[1], /提醒/);
+    assert.match(tools[2], /提醒：这个操作已经连续 3 次得到同样的结果.*ask_user/);
+  });
+});
+
+describe('agent 后台命令', () => {
+  it('用户点停止时结束这次转到后台、还没结束的命令；打开了窗口的和已经结束的不管', async () => {
+    const calls: string[] = [];
+    const tools: AgentTools = {
+      list: () => [
+        { name: 'shell_exec', description: '执行命令', inputSchema: { type: 'object', properties: {} } },
+        { name: 'shell_job', description: '后台命令', inputSchema: { type: 'object', properties: {} } },
+      ],
+      async call(name, args) {
+        calls.push(`${name} ${JSON.stringify(args)}`);
+        const cmd = String(args.command ?? '');
+        const text =
+          name === 'shell_job'
+            ? `后台命令 #${args.id} 已结束。`
+            : cmd === 'slow'
+              ? '命令还在运行（已运行 20 秒），已转到后台继续执行：后台编号 #5。'
+              : cmd === 'notepad'
+                ? '命令打开了窗口「记事本」，所以不再等它（后台编号 #6）。'
+                : cmd === 'done'
+                  ? '命令还在运行，已转到后台继续执行：后台编号 #7。'
+                  : 'ok';
+        return { content: [{ type: 'text', text }] };
+      },
+    };
+    const s = await startFakeLlm([
+      {
+        kind: 'tool',
+        calls: [
+          { id: 'a', name: 'shell_exec', args: { command: 'slow' } },
+          { id: 'b', name: 'shell_exec', args: { command: 'notepad' } },
+          { id: 'c', name: 'shell_exec', args: { command: 'done' } },
+        ],
+      },
+      { kind: 'tool', calls: [{ id: 'd', name: 'shell_job', args: { action: 'wait', id: 7 } }] },
+      { kind: 'hang' },
+    ]);
+    servers.push(s);
+    const ctrl = new AbortController();
+    const p = runAgent([{ role: 'user', content: 'go' }], {
+      llm: { baseUrl: s.baseUrl, apiKey: 'k', model: 'm' },
+      fetch: nodeFetch,
+      supportsVision: true,
+      supportsTools: true,
+      tools,
+      signal: ctrl.signal,
+      subagents: false,
+    });
+    while (s.requests.length < 3) await new Promise((r) => setTimeout(r, 10));
+    ctrl.abort();
+    const r = await p;
+    assert.equal(r.error?.name, 'AbortError');
+    await new Promise((r) => setTimeout(r, 10));
+    const kills = calls.filter((c) => c.includes('"kill"'));
+    assert.deepEqual(kills, ['shell_job {"action":"kill","id":5}']);
   });
 });

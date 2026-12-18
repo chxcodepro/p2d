@@ -44,6 +44,21 @@ export interface Step {
   summary: string;
   status: StepStatus;
   result?: string;
+  /** 子代理执行的步骤（subagent 这一步才有） */
+  sub?: SubStep[];
+}
+
+export interface SubStep {
+  id: string;
+  name: string;
+  summary: string;
+  status: StepStatus;
+}
+
+/** 子代理的步骤更新：同一个 id 的替换，新的追加 */
+export function mergeSubStep(list: SubStep[] | undefined, step: SubStep): SubStep[] {
+  const cur = list ?? [];
+  return cur.some((s) => s.id === step.id) ? cur.map((s) => (s.id === step.id ? step : s)) : [...cur, step];
 }
 
 /** 用户消息里的附件（界面显示用） */
@@ -655,6 +670,14 @@ function applyEvent(e: AgentEvent): void {
         }
         break;
       }
+      case 'sub_step':
+        for (let i = out.length - 1; i >= 0; i--) {
+          const it = out[i];
+          if (it.kind !== 'steps' || !it.steps.some((s) => s.id === e.parentId)) continue;
+          out[i] = { ...it, steps: it.steps.map((s) => (s.id === e.parentId ? { ...s, sub: mergeSubStep(s.sub, e.step) } : s)) };
+          break;
+        }
+        break;
       case 'notice':
         out.push({ kind: 'notice', id: uid('n'), text: e.text, tone: 'info' });
         break;
@@ -892,8 +915,9 @@ export async function send(text: string, attachments: Attachment[] = [], opts: S
         signal,
         onEvent: (e) => {
           if (e.type === 'usage') {
+            // 子代理的请求只计入用量，不是这个对话的上下文长度
             conversationStore.set((st) => ({
-              stats: toTurnStats(model.llm.model, model.contextWindow, e.stats),
+              ...(e.sub ? {} : { stats: toTurnStats(model.llm.model, model.contextWindow, e.stats) }),
               totalTokens: st.totalTokens + e.stats.promptTokens + e.stats.completionTokens,
             }));
             return;

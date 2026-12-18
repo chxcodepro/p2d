@@ -8,6 +8,7 @@ package tools
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -23,6 +24,7 @@ import (
 var (
 	procShellExecuteExW = modShell32.NewProc("ShellExecuteExW")
 	procWideCharToMB    = modKernel32.NewProc("WideCharToMultiByte")
+	procGetProcessId    = modKernel32.NewProc("GetProcessId")
 )
 
 // SHELLEXECUTEINFOW（字段顺序和对齐与 C 结构一致，32/64 位均可）
@@ -86,8 +88,11 @@ func writeAdminScript(dir, command, cwd string) (string, error) {
 	bat := filepath.Join(dir, "run.bat")
 	// 批处理里 % 需要写成 %%；命令交给 cmd /C 执行，与普通 shell_exec 的语义一致
 	const crlf = "\r\n"
-	script := "@echo off" + crlf +
-		`cd /d "` + cwd + `"` + crlf +
+	script := "@echo off" + crlf
+	for _, kv := range nonInteractiveEnv {
+		script += "set " + kv + crlf
+	}
+	script += `cd /d "` + cwd + `"` + crlf +
 		`cmd.exe /S /C "` + strings.ReplaceAll(command, "%", "%%") + `" > "` + outFile + `" 2> "` + errFile + `"` + crlf +
 		`> "` + codeFile + `" echo %errorlevel%` + crlf
 	if err := os.WriteFile(bat, oemBytes(script), 0o600); err != nil {
@@ -96,12 +101,63 @@ func writeAdminScript(dir, command, cwd string) (string, error) {
 	return bat, nil
 }
 
-func shellExecAdmin(ctx context.Context, command, cwd string, timeout time.Duration) (*Result, error) {
+// fileOutput 提权进程写到文件里的输出：运行中边写边读；结束后读进内存（临时目录随后删掉）
+type fileOutput struct {
+	path  string
+	limit int
+}
+
+func (f *fileOutput) since(off int) (string, int) {
+	fh, err := os.Open(f.path)
+	if err != nil {
+		return "", 0
+	}
+	defer fh.Close()
+	st, err := fh.Stat()
+	if err != nil {
+		return "", 0
+	}
+	total := int(st.Size())
+	if off < 0 {
+		off = 0
+	}
+	if off >= total {
+		return "", total
+	}
+	read := func(at, n int) string {
+		b := make([]byte, n)
+		m, _ := fh.ReadAt(b, int64(at))
+		s, _ := textenc.Decode(b[:m])
+		return s
+	}
+	if n := total - off; n > f.limit {
+		half := f.limit / 2
+		return read(off, half) + fmt.Sprintf("\n…（中间省略 %d 字节）…\n", n-2*half) + read(total-half, half), total
+	}
+	return read(off, total-off), total
+}
+
+// toMemory 把文件里的输出读进内存（位置和文件一致）
+func (f *fileOutput) toMemory(limit int) *limitedBuffer {
+	b := &limitedBuffer{limit: limit}
+	if fh, err := os.Open(f.path); err == nil {
+		_, _ = io.Copy(b, fh)
+		fh.Close()
+	}
+	return b
+}
+
+func shellExecAdmin(ctx context.Context, command, cwd string, timeout, wait time.Duration) (*Result, error) {
 	dir, err := os.MkdirTemp("", "p2d-admin-")
 	if err != nil {
 		return nil, fmt.Errorf("无法创建临时目录：%v", err)
 	}
-	defer os.RemoveAll(dir)
+	keepDir := false
+	defer func() {
+		if !keepDir {
+			os.RemoveAll(dir)
+		}
+	}()
 	bat, err := writeAdminScript(dir, command, cwd)
 	if err != nil {
 		return nil, err
@@ -115,7 +171,7 @@ func shellExecAdmin(ctx context.Context, command, cwd string, timeout time.Durat
 	info := shellExecuteInfo{fMask: seeMaskNoCloseProcess | seeMaskNoAsync, lpVerb: verb, lpFile: file, lpParameters: params, lpDirectory: wd, nShow: 0}
 	info.cbSize = uint32(unsafe.Sizeof(info))
 
-	start := time.Now()
+	// SEE_MASK_NOASYNC：用户在 UAC 框上点了「是」或「否」才返回
 	r, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&info)))
 	if r == 0 {
 		if errno, ok := callErr.(syscall.Errno); ok && errno == errorCancelled {
@@ -126,49 +182,33 @@ func shellExecAdmin(ctx context.Context, command, cwd string, timeout time.Durat
 	if info.hProcess == 0 {
 		return ErrorResult("已请求管理员权限，但没有拿到进程句柄，无法获取执行结果。"), nil
 	}
-	defer syscall.CloseHandle(info.hProcess)
 
-	// 分段等待，以便响应取消
-	timedOut, canceled := false, false
-	deadline := time.Now().Add(timeout)
-	for {
-		ev, _ := syscall.WaitForSingleObject(info.hProcess, 500)
-		if ev == syscall.WAIT_OBJECT_0 {
-			break
+	// 和普通命令一样按后台命令处理：等到 wait 还没结束就转到后台；进程句柄和临时目录在命令结束后再关、再删
+	keepDir = true
+	h := info.hProcess
+	j := newJob(command, cwd, "（已通过 UAC 以管理员身份执行）\n", timeout)
+	pid, _, _ := procGetProcessId.Call(uintptr(h))
+	j.pid = int(pid)
+	outF := &fileOutput{path: outFile, limit: shellMaxOutput}
+	errF := &fileOutput{path: errFile, limit: shellMaxOutput / 2}
+	j.out, j.errOut = outF, errF
+	// 普通权限结束不了提权进程的子进程（taskkill 会被拒绝），只能结束这个 cmd
+	j.kill = func() { _ = syscall.TerminateProcess(h, 1) }
+	go func() {
+		_, _ = syscall.WaitForSingleObject(h, syscall.INFINITE)
+		code := -1
+		if b, err := os.ReadFile(codeFile); err == nil {
+			if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+				code = n
+			}
 		}
-		if ctx.Err() != nil {
-			canceled = true
-		} else if time.Now().After(deadline) {
-			timedOut = true
-		}
-		if timedOut || canceled {
-			_ = syscall.TerminateProcess(info.hProcess, 1)
-			break
-		}
-	}
-
-	var sb strings.Builder
-	sb.WriteString("（已通过 UAC 以管理员身份执行）\n")
-	switch {
-	case timedOut:
-		fmt.Fprintf(&sb, "超时（%v）已结束进程\n", timeout)
-	case canceled:
-		sb.WriteString("已取消\n")
-	}
-	code := -1
-	if b, err := os.ReadFile(codeFile); err == nil {
-		if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
-			code = n
-		}
-	}
-	fmt.Fprintf(&sb, "退出码：%d（耗时 %.1f 秒，目录 %s）\n", code, time.Since(start).Seconds(), cwd)
-	if out := readLimited(outFile, shellMaxOutput); out != "" {
-		sb.WriteString("--- 标准输出 ---\n" + out + "\n")
-	}
-	if e := readLimited(errFile, shellMaxOutput/2); e != "" {
-		sb.WriteString("--- 错误输出 ---\n" + e + "\n")
-	}
-	res := TextResult(sb.String())
-	res.IsError = timedOut || canceled
-	return res, nil
+		j.mu.Lock()
+		j.out, j.errOut = outF.toMemory(shellMaxOutput), errF.toMemory(shellMaxOutput/2)
+		j.mu.Unlock()
+		j.finish(code, nil)
+		syscall.CloseHandle(h)
+		os.RemoveAll(dir)
+	}()
+	j.armTimeout()
+	return j.await(ctx, wait, true), nil
 }
