@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"regexp"
@@ -181,8 +182,8 @@ func (j *shellJob) outputs() (outputSource, outputSource) {
 
 func (j *shellJob) outTotal() int {
 	o, e := j.outputs()
-	_, a := o.since(1 << 62)
-	_, b := e.since(1 << 62)
+	_, a := o.since(math.MaxInt)
+	_, b := e.since(math.MaxInt)
 	return a + b
 }
 
@@ -190,7 +191,7 @@ func (j *shellJob) outTotal() int {
 func (j *shellJob) promptLine() string {
 	o, e := j.outputs()
 	for _, src := range []outputSource{o, e} {
-		_, total := src.since(1 << 62)
+		_, total := src.since(math.MaxInt)
 		s, _ := src.since(total - 300)
 		s = strings.TrimRight(s, " \t")
 		if s == "" || strings.HasSuffix(s, "\n") || strings.HasSuffix(s, "\r") {
