@@ -15,7 +15,7 @@
 ![macOS](https://img.shields.io/badge/macOS-10.13%2B-000000?logo=apple)
 ![Android](https://img.shields.io/badge/Android-7.0%2B-3DDC84?logo=android&logoColor=white)
 ![iOS](https://img.shields.io/badge/iOS-16.4%2B-000000?logo=apple)
-[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 [安装说明](docs/INSTALL.md) · [下载](https://github.com/chxcodepro/p2d/releases) · [开发说明](docs/DEV.md) · [通信协议](docs/PROTOCOL.md)
 
@@ -153,7 +153,7 @@ APK 签名、麒麟各 CPU 的打包方式、调试方法等见 [开发说明](d
 
 ## 许可证
 
-本项目以 [MIT 许可证](LICENSE) 开源。
+本项目采用 [MITNC-1.0](LICENSE) 许可。
 
 ## 友情链接
 

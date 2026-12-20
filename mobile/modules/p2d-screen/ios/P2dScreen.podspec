@@ -7,7 +7,7 @@ Pod::Spec.new do |s|
   s.version        = package['version']
   s.summary        = package['description']
   s.description    = package['description']
-  s.license        = 'MIT'
+  s.license        = 'MITNC-1.0'
   s.author         = 'P2D'
   s.homepage       = 'https://github.com/chxcodepro/p2d'
   s.platforms      = {
