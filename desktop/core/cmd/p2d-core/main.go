@@ -47,6 +47,9 @@ func exeDir() string {
 // 改名前叫 PhoneToDesktop：新目录还没有时把旧目录整个改名过来，配对记录、记住的手机都在里面。
 // 和电脑端界面（Electron）的数据目录是同一个，一般已经由界面先搬好了。
 func stateDir() string {
+	if d := os.Getenv("P2D_DATA_DIR"); filepath.IsAbs(d) {
+		return d
+	}
 	d, err := os.UserConfigDir()
 	if err != nil {
 		return ""

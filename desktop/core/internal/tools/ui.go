@@ -26,6 +26,7 @@ func registerUI(r *Registry) {
 			"window":       str("窗口标题（包含即可）；不填为前台窗口；「任务栏」为任务栏"),
 			"name":         str("只列出名称包含这段文字的元素"),
 			"type":         str("只列出这种类型的元素，如 按钮、编辑、菜单项、列表项、复选框"),
+			"quick":        boolean("快速读取可见控件，最多 48 条，不还原最小化窗口"),
 			"list_windows": boolean("列出所有打开的窗口（标题、程序、位置），不读取元素"),
 			"max":          intg("最多列出的元素数，默认 150，最大 500"),
 		}),
@@ -64,6 +65,7 @@ func uiTree(ctx context.Context, raw json.RawMessage) (*Result, error) {
 		Window      string `json:"window"`
 		Name        string `json:"name"`
 		Type        string `json:"type"`
+		Quick       bool   `json:"quick"`
 		ListWindows bool   `json:"list_windows"`
 		Max         int    `json:"max"`
 	}
@@ -72,7 +74,8 @@ func uiTree(ctx context.Context, raw json.RawMessage) (*Result, error) {
 	}
 	p := uia.Params{Mode: "tree", Window: a.Window, Name: a.Name, Type: a.Type, Max: a.Max}
 	// 还原窗口会改变用户的桌面：和 ui_act 用同样的权限要求
-	p.Restore = allowed(ctx, perm.CatInput, perm.Write)
+	p.Restore = !a.Quick && allowed(ctx, perm.CatInput, perm.Write)
+	p.Quick = a.Quick
 	if a.ListWindows {
 		p.Mode = "windows"
 	}

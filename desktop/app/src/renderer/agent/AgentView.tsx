@@ -39,9 +39,9 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { formatWindow } from '@agent/contextWindow';
 import { listModelsDetailed } from '@agent/llm';
 import { filterModels } from '@agent/modelList';
-import { MODEL_PRESETS, type PresetId } from '@agent/presets';
+import { MODEL_PRESETS, type PresetId } from './model';
 import { defaultPrompt, MAX_PROMPT } from '@agent/promptPresets';
-import { reasoningOptions, type ReasoningLevel } from '@agent/reasoning';
+import { reasoningOptions as levels, type ReasoningLevel } from '@agent/reasoning';
 import { Button, Spinner } from '@/components/ui';
 import { APPEARANCES, setAppearance, useAppearance } from '@/lib/appearance';
 import { cn } from '@/lib/utils';
@@ -96,14 +96,25 @@ type Panel = 'settings' | 'extensions' | 'schedules' | null;
 
 export function AgentView() {
   const [panel, setPanel] = useState<Panel>(null);
-  const [sidebar, setSidebar] = useState(true);
+  const [sidebar, setSidebar] = useState(() => window.matchMedia('(min-width: 768px)').matches);
+  useEffect(() => {
+    const wide = window.matchMedia('(min-width: 768px)');
+    const update = () => setSidebar(wide.matches);
+    wide.addEventListener('change', update);
+    return () => wide.removeEventListener('change', update);
+  }, []);
   const conv = useStore(convStore);
   const [dragging, setDragging] = useState(false);
   const empty = conv.items.length === 0;
 
   return (
-    <div className="flex min-h-0 flex-1 bg-background">
-      {sidebar ? <Sidebar onPanel={setPanel} /> : null}
+    <div className="relative flex min-h-0 flex-1 bg-background">
+      {sidebar ? <>
+        <button className="absolute inset-0 z-30 bg-black/30 md:hidden" aria-label="收起侧栏" onClick={() => setSidebar(false)} />
+        <div className="absolute inset-y-0 left-0 z-30 flex md:static md:z-auto" onClick={() => { if (window.innerWidth < 768) setSidebar(false); }}>
+          <Sidebar onPanel={setPanel} />
+        </div>
+      </> : null}
       <main
         className="relative flex min-w-0 flex-1 flex-col"
         onDragOver={(e) => {
@@ -131,7 +142,7 @@ export function AgentView() {
         </header>
         {empty ? <Welcome onSettings={() => setPanel('settings')} /> : <Messages items={conv.items} running={conv.running} />}
         {/* 输入框始终在底部，新对话和对话中位置一样，切换时不跳 */}
-        <div className="shrink-0 px-6 pb-3">
+        <div className="shrink-0 px-3 pb-3 min-[560px]:px-6">
           <div className="mx-auto max-w-[46rem]">
             <Composer onSettings={() => setPanel('settings')} />
           </div>
@@ -648,10 +659,10 @@ function ConfirmPicker() {
   const { open, setOpen, ref } = usePopover();
   const cur = CONFIRM_MODES.find((m) => m.id === settings.confirm) ?? CONFIRM_MODES[0];
   return (
-    <div ref={ref} className="relative min-w-0">
+    <div ref={ref} className="relative shrink-0">
       <button className={cn(chip, settings.confirm === 'off' && 'text-warning-foreground', open && 'bg-accent text-foreground')} title="操作确认" onClick={() => setOpen((v) => !v)}>
         <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-        <span className="truncate">{cur.short}</span>
+        <span className="hidden truncate min-[560px]:inline">{cur.short}</span>
         <ChevronDown className="h-3 w-3 shrink-0" />
       </button>
       {open ? (
@@ -680,6 +691,10 @@ function ConfirmPicker() {
 }
 
 /** 输入框下面的思考程度：当前模型能调时显示，点开选档位 */
+function reasoningOptions(id: PresetId, model: string) {
+  return id === 'anthropic' || id === 'gemini' ? [] : levels(id, model);
+}
+
 function EffortPicker() {
   const model = useStore(modelStore);
   const { open, setOpen, ref } = usePopover();
@@ -724,7 +739,7 @@ function ModelPicker({ onSettings }: { onSettings: () => void }) {
   const { open, setOpen, ref } = usePopover();
   const cur = model.presets[model.active];
   return (
-    <div ref={ref} className="relative min-w-0 max-w-[260px]">
+    <div ref={ref} className="min-w-0 max-w-[260px] min-[560px]:relative">
       <button
         className={cn(chip, 'max-w-full', open && 'bg-accent text-foreground')}
         onClick={() => setOpen((v) => !v)}
@@ -734,7 +749,7 @@ function ModelPicker({ onSettings }: { onSettings: () => void }) {
         <ChevronDown className="h-3 w-3 shrink-0" />
       </button>
       {open ? (
-        <div className={cn(popover, 'w-64 p-1')}>
+        <div className={cn(popover, 'w-64 p-1 max-[559px]:left-1')}>
           {MODEL_PRESETS.map((p) => {
             const s = model.presets[p.id];
             const ready = model.hasKey[p.id] && !!s.model;
@@ -943,7 +958,7 @@ function Composer({ onSettings }: { onSettings: () => void }) {
         </div>
       </div>
       {/* 输入框下面一排：左边操作确认，右边模型、思考程度、上下文（参考 DeepSeek Harness） */}
-      <div className="mt-1.5 flex items-center gap-1 px-1">
+      <div className="relative mt-1.5 flex items-center gap-1 px-1">
         <ConfirmPicker />
         <div className="flex-1" />
         <ModelPicker onSettings={onSettings} />
@@ -1103,10 +1118,10 @@ function Choice({ it }: { it: ChoiceItem }) {
 function ModelSettings({ onClose }: { onClose: () => void }) {
   const model = useStore(modelStore);
   const [active, setActive] = useState<PresetId>(model.active);
-  // 三个预设各自的草稿和 Key：切换预设不丢已经填的内容，点「保存并使用」时一起保存
+  // 每个预设各自的草稿和 Key：切换预设不丢已经填的内容，点「保存并使用」时一起保存
   const [drafts, setDrafts] = useState<Record<PresetId, PresetSettings>>(model.presets);
-  const [keys, setKeys] = useState<Record<PresetId, string>>({ openai: '', deepseek: '', custom: '' });
-  const [savedKeys, setSavedKeys] = useState<Record<PresetId, string>>({ openai: '', deepseek: '', custom: '' });
+  const [keys, setKeys] = useState<Record<PresetId, string>>({ openai: '', deepseek: '', anthropic: '', gemini: '', custom: '' });
+  const [savedKeys, setSavedKeys] = useState<Record<PresetId, string>>({ openai: '', deepseek: '', anthropic: '', gemini: '', custom: '' });
   const [showKey, setShowKey] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -1144,7 +1159,7 @@ function ModelSettings({ onClose }: { onClose: () => void }) {
     setLoading(true);
     setError('');
     try {
-      const { ids: list, windows } = await listModelsDetailed({ baseUrl: draft.baseUrl.trim(), apiKey: key.trim() }, ipcFetch);
+      const { ids: list, windows } = await listModelsDetailed({ protocol: draft.protocol, baseUrl: draft.baseUrl.trim(), apiKey: key.trim() }, ipcFetch);
       patch({ models: list, windows, model: draft.model || list[0] || '' });
       if (!list.length) setError('接口没有返回模型，可以直接填写模型名');
     } catch (e) {
@@ -1173,7 +1188,7 @@ function ModelSettings({ onClose }: { onClose: () => void }) {
 
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/30 dark:bg-black/60 p-6">
-      <div className="flex max-h-full w-[520px] flex-col rounded-xl border border-border bg-background shadow-xl">
+      <div className="flex max-h-full w-[520px] max-w-full min-w-0 flex-col rounded-xl border border-border bg-background shadow-xl">
         <div className="flex h-12 shrink-0 items-center justify-between border-b border-border px-5">
           <span className="font-semibold">设置</span>
           <button className="text-muted-foreground hover:text-foreground" onClick={close} aria-label="关闭">
@@ -1181,7 +1196,7 @@ function ModelSettings({ onClose }: { onClose: () => void }) {
           </button>
         </div>
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 text-[13px]">
-          <div className="flex rounded-lg bg-muted p-1">
+          <div className="grid grid-cols-3 gap-1 rounded-lg bg-muted p-1 min-[560px]:grid-cols-5">
             {MODEL_PRESETS.map((p) => (
               <button
                 key={p.id}
@@ -1197,7 +1212,7 @@ function ModelSettings({ onClose }: { onClose: () => void }) {
               <Field label="名称">
                 <input className={field} value={draft.name} placeholder="如：通义千问" onChange={(e) => patch({ name: e.target.value })} />
               </Field>
-              <Field label="接口地址" hint="兼容 OpenAI 协议的地址，一般以 /v1 结尾">
+              <Field label="接口地址">
                 <input className={field} value={draft.baseUrl} placeholder="https://<接口地址>/v1" onChange={(e) => patch({ baseUrl: e.target.value })} />
                 <div className="mt-1.5 flex items-center gap-2 text-xs text-muted-foreground">
                   本机模型：
@@ -1207,7 +1222,7 @@ function ModelSettings({ onClose }: { onClose: () => void }) {
                       className="rounded border border-border px-2 py-0.5 text-foreground hover:bg-accent"
                       title={`${m.baseUrl}（本机模型不校验 Key，自动填一个）`}
                       onClick={() => {
-                        patch({ name: m.name, baseUrl: m.baseUrl, supportsVision: false, models: [] });
+                        patch({ protocol: 'chat', name: m.name, baseUrl: m.baseUrl, supportsVision: false, models: [] });
                         if (!key.trim()) setKey(m.key);
                       }}
                     >
@@ -1222,6 +1237,17 @@ function ModelSettings({ onClose }: { onClose: () => void }) {
               <div className="text-muted-foreground">{draft.baseUrl}</div>
             </Field>
           )}
+          <Field label="接口协议">
+            <select className={field} aria-label="接口协议" value={draft.protocol} disabled={loading || active === 'anthropic' || active === 'gemini'}
+              onChange={(e) => patch({ protocol: e.target.value as PresetSettings['protocol'], models: [], windows: {} })}>
+              {active !== 'anthropic' && active !== 'gemini' && <>
+                <option value="chat">OpenAI Chat Completions</option>
+                <option value="responses">OpenAI Responses</option>
+              </>}
+              {(active === 'custom' || active === 'anthropic') && <option value="anthropic">Anthropic Messages</option>}
+              {(active === 'custom' || active === 'gemini') && <option value="gemini">Gemini GenerateContent</option>}
+            </select>
+          </Field>
           <Field label="API Key" hint={keyStorageHint(encrypted)}>
             <div className="flex gap-2">
               <input
@@ -1270,7 +1296,17 @@ function ModelSettings({ onClose }: { onClose: () => void }) {
             <Toggle label="支持图片" hint="能看截图；不支持时改用命令和控件树操作" on={draft.supportsVision} onChange={(v) => patch({ supportsVision: v })} />
             <Toggle label="支持工具调用" hint="关掉后只能聊天，不能操作电脑、联网" on={draft.supportsTools} onChange={(v) => patch({ supportsTools: v })} />
           </div>
-          {reasoningOptions(active, draft.model).length ? (
+          {/^win/i.test(navigator.platform) && (
+          <Field label="Windows 读屏方式">
+            <select className={field} aria-label="Windows 读屏方式" value={draft.screenMode}
+              onChange={(e) => patch({ screenMode: e.target.value as PresetSettings['screenMode'] })}>
+              <option value="auto">原生优先，必要时截图</option>
+              <option value="native">仅原生控件</option>
+              <option value="visual">由模型选择</option>
+            </select>
+          </Field>
+          )}
+          {reasoningOf(active, draft) !== null ? (
             <Field label="思考程度" hint="输入框里也能随时切换；越强回答越仔细，但更慢、用量更多">
               <EffortSlider
                 options={reasoningOptions(active, draft.model)}
@@ -1283,9 +1319,9 @@ function ModelSettings({ onClose }: { onClose: () => void }) {
             label="上下文长度"
             hint={`自动：${formatWindow(autoWindow)}（${draft.windows?.[draft.model.trim()] ? '接口提供' : '按模型官方数据'}），一般不用改。用到 ${Math.round(AUTO_COMPRESS_RATIO * 100)}% 时自动压缩较早的对话`}
           >
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap gap-2">
               <input
-                className={field}
+                className={cn(field, "min-w-20 flex-1")}
                 type="number"
                 min={4000}
                 value={draft.contextWindow ?? ''}
@@ -1328,7 +1364,7 @@ function ModelSettings({ onClose }: { onClose: () => void }) {
           <Button size="sm" variant="outline" onClick={close}>
             取消
           </Button>
-          <Button size="sm" onClick={() => void saveAll()}>
+          <Button size="sm" onClick={() => void saveAll().catch((err) => alert(String(err)))}>
             保存并使用
           </Button>
         </div>

@@ -54,6 +54,7 @@
 |---|---|---|
 | 手机 | Android（arm64 / armv7） | `P2D-<版本>-android.apk` |
 | 电脑 | Windows 10 / 11、Windows 7 SP1（x64 / x86） | `P2D-<版本>-win-x64-setup.exe` / `-win-ia32-setup.exe`（安装程序） |
+| 电脑 | Windows x64 / x86 免安装版 | `P2D-win-x64-portable.zip` / `P2D-win-ia32-portable.zip` |
 | 电脑 | 银河麒麟 V10 arm64（飞腾、鲲鹏、海思麒麟） | `P2D-<版本>-linux-arm64.deb` |
 | 电脑 | 银河麒麟 V10 x86_64（兆芯、海光、Intel） | `P2D-<版本>-linux-amd64.deb` |
 | 电脑 | macOS 10.13 及以上（Apple 芯片 / Intel） | `P2D-<版本>-mac-arm64.dmg` / `-mac-x64.dmg` |
@@ -61,11 +62,17 @@
 
 不支持：龙芯（loongarch64、mips64el）、申威（sw64）。Mac 版和 iPhone 版还没有真机测试，也没有苹果开发者签名，安装方法见 [安装说明](docs/INSTALL.md)。
 
+## 在 Windows 上直接使用 AI 助手
+
+解压完整便携包后运行 `P2D.exe`，或在安装版切换到「AI 助手」。电脑端可独立使用，在「设置」里选择 OpenAI、DeepSeek、Claude、Gemini 或自定义接口。自定义接口支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages 和 Gemini GenerateContent。
+
+Windows 默认先读原生控件，点击、输入后一起返回控件状态。只想用文字模型时可选择「仅原生控件」。游戏、远程桌面和自绘画布可能无法提供控件内容。数据位置和升级方法见 [Windows 安装说明](docs/INSTALL.md)。
+
 ## 快速开始
 
 1. 从 [Releases](https://github.com/chxcodepro/p2d/releases) 下载对应电脑的安装包。
 2. 电脑上运行：
-   - **Windows**：把 exe 放到固定的目录（不要直接在 U 盘里运行），双击运行。
+   - **Windows**：运行安装程序并选择目录，或将便携包完整解压到可写目录。
    - **银河麒麟**：
 
      ```bash

@@ -1,11 +1,21 @@
-// 电脑端助手的模型配置：和手机端一样三个预设（OpenAI、DeepSeek、自定义）各存一份，切换预设不丢。
+// 电脑端助手的模型配置：和手机端一样各个预设（OpenAI、DeepSeek、自定义）各存一份，切换预设不丢。
 // 配置存在数据目录的 agent/config.json，API Key 由主进程用系统加密存储保存（Windows 是 DPAPI），页面里不长期持有。
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { resolveContextWindow } from '@agent/contextWindow';
 import { configProblem, type LlmConfig } from '@agent/llm';
-import { getPreset, MODEL_PRESETS, type PresetId } from '@agent/presets';
+import { MODEL_PRESETS as originalPresets, type PresetId as SharedPreset } from '@agent/presets';
+import type { Protocol } from '@agent/protocols';
+import type { ScreenMode } from './nativeScreen';
 import { defaultPrompt } from '@agent/promptPresets';
 import { effectiveReasoning, reasoningBody, type ReasoningLevel } from '@agent/reasoning';
+
+export type PresetId = SharedPreset | 'anthropic' | 'gemini';
+export const MODEL_PRESETS = [
+  ...originalPresets.slice(0, 2),
+  { id: 'anthropic', label: 'Claude', baseUrl: 'https://api.anthropic.com/v1', supportsVision: true, supportsTools: true },
+  { id: 'gemini', label: 'Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', supportsVision: true, supportsTools: true },
+  ...originalPresets.slice(2),
+] as const;
 
 export function createStore<T extends object>(initial: T) {
   let state = initial;
@@ -33,6 +43,8 @@ export function useStore<T extends object>(s: Store<T>): T {
 }
 
 export interface PresetSettings {
+  protocol: Protocol;
+  screenMode: ScreenMode;
   model: string;
   /** 自定义预设的名称和接口地址（OpenAI / DeepSeek 用预置地址） */
   name: string;
@@ -66,6 +78,8 @@ function defaults(): Record<PresetId, PresetSettings> {
   const out = {} as Record<PresetId, PresetSettings>;
   for (const p of MODEL_PRESETS) {
     out[p.id] = {
+      protocol: p.id === 'anthropic' || p.id === 'gemini' ? p.id : 'chat',
+      screenMode: 'auto',
       model: '',
       name: p.id === 'custom' ? '' : p.label,
       baseUrl: p.baseUrl,
@@ -82,7 +96,7 @@ function defaults(): Record<PresetId, PresetSettings> {
 export const modelStore = createStore<ModelState>({
   active: 'deepseek',
   presets: defaults(),
-  hasKey: { openai: false, deepseek: false, custom: false },
+  hasKey: { openai: false, deepseek: false, anthropic: false, gemini: false, custom: false },
   ready: false,
 });
 
@@ -133,7 +147,8 @@ export async function setApiKey(id: PresetId, key: string): Promise<void> {
 export const getApiKey = (id: PresetId) => window.p2d.agent.key(id);
 
 /** 某个预设当前的思考程度；这个模型不能调时为 null */
-export function reasoningOf(id: PresetId, s: Pick<PresetSettings, 'model' | 'reasoning' | 'thinking'>): ReasoningLevel | null {
+export function reasoningOf(id: PresetId, s: Pick<PresetSettings, 'model' | 'reasoning' | 'thinking' | 'protocol'>): ReasoningLevel | null {
+  if (id === 'anthropic' || id === 'gemini' || s.protocol === 'anthropic' || s.protocol === 'gemini') return null;
   return effectiveReasoning(id, s.model, s.reasoning, s.thinking);
 }
 
@@ -147,6 +162,7 @@ export function contextWindowOf(s: Pick<PresetSettings, 'model' | 'contextWindow
 
 export interface ResolvedModel {
   llm: LlmConfig;
+  screenMode: ScreenMode;
   label: string;
   supportsVision: boolean;
   supportsTools: boolean;
@@ -157,13 +173,14 @@ export interface ResolvedModel {
 
 export async function resolveActiveModel(id = modelStore.get().active): Promise<ResolvedModel> {
   const s = modelStore.get().presets[id];
-  const llm: LlmConfig = { baseUrl: s.baseUrl.trim(), apiKey: await getApiKey(id), model: s.model.trim() };
+  const llm: LlmConfig = { protocol: s.protocol, baseUrl: s.baseUrl.trim(), apiKey: await getApiKey(id), model: s.model.trim() };
   // 思考程度（见 @agent/reasoning）
-  const extra = reasoningBody(id, reasoningOf(id, s));
+  const extra = reasoningBody(id === 'anthropic' || id === 'gemini' ? 'custom' : id, reasoningOf(id, s));
   if (extra) llm.extraBody = extra;
-  const label = id === 'custom' ? s.name || '自定义' : getPreset(id).label;
+  const label = id === 'custom' ? s.name || '自定义' : MODEL_PRESETS.find((p) => p.id === id)!.label;
   return {
     llm,
+    screenMode: s.screenMode,
     label: s.model ? `${label} · ${s.model}` : label,
     supportsVision: s.supportsVision,
     supportsTools: s.supportsTools,
@@ -186,6 +203,7 @@ export function useKeyEncrypted(): boolean | null {
 
 /** 保存方式的说明，照实写：加密不可用时说明是明文 */
 export function keyStorageHint(encrypted: boolean | null): string {
+  if (encrypted === false && /^win/i.test(navigator.platform)) return 'Windows 加密存储不可用，无法保存密钥';
   if (encrypted === false) return '保存在这台电脑上。这台电脑没有可用的系统密钥环，Key 以明文存在本机用户目录里';
   return '保存在这台电脑上，用系统的加密存储';
 }

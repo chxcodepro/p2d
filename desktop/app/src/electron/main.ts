@@ -1,5 +1,6 @@
 // P2D 电脑端主进程：启动 Core、轮询状态、主窗口、托盘、被控红框、断开热键。
 import { app, BrowserWindow, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, screen, session, shell, systemPreferences, Tray } from 'electron';
+import { initLocalData, localData, portable } from './portable';
 import { captureRegion } from './capture';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -162,7 +163,8 @@ if (process.platform === 'win32' && Number(os.release().split('.')[0]) < 10) {
 
 // 数据目录：改名前叫 PhoneToDesktop（%APPDATA%\PhoneToDesktop、~/.config/PhoneToDesktop），现在是 p2d。
 // 第一次运行新版时把旧目录搬过来（设置、运行日志，以及 Core 的配对记录都在里面）；要在单实例锁之前做（锁文件也在这个目录里）
-migrateUserData();
+const dataReady = !localData || initLocalData();
+if (!localData) migrateUserData();
 
 function migrateUserData(): void {
   const appData = app.getPath('appData');
@@ -188,7 +190,8 @@ function migrateUserData(): void {
 }
 
 // 只允许运行一个实例
-if (!app.requestSingleInstanceLock()) {
+const primary = dataReady && app.requestSingleInstanceLock();
+if (!primary && dataReady) {
   app.quit();
 } else {
   app.on('second-instance', () => showMainWindow());
@@ -338,7 +341,7 @@ function createMainWindow(): void {
     },
   });
   mainWindow.setMenu(null);
-  if (readWindowState().mode === 'agent') applyMode('agent');
+  if ((readWindowState().mode ?? (portable ? 'agent' : 'phone')) === 'agent') applyMode('agent');
   // 拖动、调大小时事件很密，停下半秒后再存（resized / moved 只有 Windows 和 Mac 有）
   let saveTimer: NodeJS.Timeout | undefined;
   const saveLater = () => {
@@ -607,8 +610,9 @@ app.on('web-contents-created', (_e, contents) => {
 });
 
 app.whenReady().then(() => {
+  if (!primary) return;
   session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
-  initAutostart();
+  if (!portable) initAutostart();
   registerIpc();
   overlays = new OverlayManager(rendererDir, preloadPath);
   agentOverlays = new OverlayManager(rendererDir, preloadPath, 'agent');

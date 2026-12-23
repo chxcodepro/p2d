@@ -18,6 +18,14 @@ import (
 // UI Automation 调用可能被没有响应的程序卡住，所以放在单独的线程里，超时就先返回（那个线程会在程序恢复后自行结束）。
 func Run(ctx context.Context, p Params) (string, error) {
 	p.normalize()
+	if p.Quick && p.Mode == "tree" {
+		if p.Max > 48 {
+			p.Max = 48
+		}
+		fast, cancel := context.WithTimeout(ctx, 850*time.Millisecond)
+		defer cancel()
+		ctx = fast
+	}
 	// 和截图、键鼠一致使用物理像素坐标
 	screen.Init()
 	type result struct {
@@ -62,10 +70,14 @@ func runCOM(p Params) (string, error) {
 	}
 	defer walker.release()
 	s := &session{auto: auto, walker: walker, p: p}
+	if p.Quick {
+		s.deadline = time.Now().Add(650 * time.Millisecond)
+	}
 	return s.run()
 }
 
 type session struct {
+	deadline     time.Time
 	auto, walker com
 	p            Params
 	out          []string
@@ -151,6 +163,10 @@ func (s *session) describe(e com, i info) string {
 		line += " 当前焦点"
 	}
 	if i.ctype == controlEdit || i.ctype == controlComboBox {
+		var password int32
+		if e.call1(elemIsPassword, uintptr(unsafe.Pointer(&password))) < 0 || password != 0 {
+			return line + " 密码框"
+		}
 		if vp := e.pattern(patternValue, &iidValuePattern); vp.ok() {
 			v := vp.bstr(valueCurrentValue)
 			vp.release()
@@ -160,6 +176,9 @@ func (s *session) describe(e com, i info) string {
 	// 勾选 / 选中 / 展开状态（只查可能有这些状态的类型，减少调用）
 	switch i.ctype {
 	case controlCheckBox, controlMenuItem, controlButton, controlRadioButton, controlListItem, controlTreeItem, controlTabItem:
+		if s.p.Quick && i.ctype == controlButton {
+			return line
+		}
 		if tp := e.pattern(patternToggle, &iidTogglePattern); tp.ok() {
 			line += " " + map[int32]string{0: "未勾选", 1: "已勾选", 2: "部分勾选"}[tp.int32(toggleState)]
 			tp.release()
@@ -242,7 +261,7 @@ func (s *session) findWindow() com {
 // walk 遍历子元素。tree 且没有筛选时按层级缩进列出有名称的元素；否则只收集 / 列出匹配的。
 func (s *session) walk(e com, depth, indent int) {
 	for c := s.walker.out1(walkerGetFirstChild, uintptr(e.p)); c.ok(); {
-		if s.count >= s.p.Max {
+		if s.count >= s.p.Max || (s.p.Quick && time.Now().After(s.deadline)) {
 			s.more = true
 			c.release()
 			return
@@ -266,7 +285,7 @@ func (s *session) walk(e com, depth, indent int) {
 				}
 				s.count++
 			}
-			if depth < s.p.Depth {
+			if depth < s.p.Depth && !s.more {
 				s.walk(c, depth+1, next)
 			}
 		}

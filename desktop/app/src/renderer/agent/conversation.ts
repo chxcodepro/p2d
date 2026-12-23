@@ -12,6 +12,7 @@ import type { AgentToolsInfo } from '../../shared/types';
 import { ipc, ipcFetch, uid } from './bridge';
 import { extensionApi, extensionPrompt, initExtensions, setPlatformOs } from './extensions';
 import { createStore, initSettings, resolveActiveModel, settingsStore, type ConfirmMode, type ResolvedModel } from './model';
+import { withNativeScreen } from './nativeScreen';
 import { desktopSystemPrompt } from './prompt';
 import { initSchedules, scheduleApi, scheduledPrompt } from './schedules';
 
@@ -581,7 +582,10 @@ async function runTurn(model: ResolvedModel, makeUser: (m: ResolvedModel) => Cha
       history: [...st.history, userMsg],
       items: st.items.map((it) => (it.kind === 'user' && it.id === userItemId ? { ...it, histLen: st.history.length } : it)),
     }));
-    const tools = buildTools(info);
+    const mode = info?.os === 'windows' ? model.screenMode : 'visual';
+    const request = typeof userMsg.content === 'string' ? userMsg.content :
+      (userMsg.content ?? []).map((p) => p.type === 'text' ? p.text : '').join(' ');
+    const tools = withNativeScreen(buildTools(info), mode, request);
     const custom = [model.systemPrompt, opts.extraPrompt].filter(Boolean).join('\n\n');
     for (let attempt = 0; ; attempt++) {
       const r = await runAgent(convStore.get().history, {
@@ -596,6 +600,7 @@ async function runTurn(model: ResolvedModel, makeUser: (m: ResolvedModel) => Cha
             host: info?.host ?? '本机',
             os: info?.os ?? '',
             canSee,
+            screenMode: mode,
             supportsTools: model.supportsTools,
             pcTools: !!info,
             extensionPrompt: extensionPrompt(),

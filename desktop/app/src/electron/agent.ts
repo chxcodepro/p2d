@@ -284,11 +284,16 @@ function getKey(preset: string): string {
   }
 }
 
+function protectSecret(value: string): string {
+  if (safeStorage.isEncryptionAvailable()) return safeStorage.encryptString(value).toString('base64');
+  if (process.platform === 'win32') throw new Error('Windows 加密存储暂不可用，未保存密钥');
+  return 'plain:' + value;
+}
+
 function setKey(preset: string, key: string): void {
   const all = readJson<Record<string, string>>(keysPath(), {});
   if (!key) delete all[preset];
-  // 系统没有可用的加密存储（Linux 没装密钥环）时只能明文保存，文件在用户自己的数据目录里
-  else all[preset] = safeStorage.isEncryptionAvailable() ? safeStorage.encryptString(key).toString('base64') : `plain:${key}`;
+  else all[preset] = protectSecret(key);
   writeJson(keysPath(), all);
 }
 
@@ -335,7 +340,7 @@ function getSecret(key: string): string {
 function setSecret(key: string, value: string): void {
   const all = readJson<Record<string, string>>(secretsPath(), {});
   if (!value) delete all[key];
-  else all[key] = safeStorage.isEncryptionAvailable() ? safeStorage.encryptString(value).toString('base64') : `plain:${value}`;
+  else all[key] = protectSecret(value);
   writeJson(secretsPath(), all);
 }
 
@@ -346,6 +351,19 @@ const STORES = new Set(['extensions', 'schedules', 'settings']);
 const validId = (id: unknown): id is string => typeof id === 'string' && /^[\w-]{1,64}$/.test(id);
 
 export function registerAgentIpc(): void {
+  // Upgrade legacy plaintext entries after Electron's Windows keystore is ready.
+  if (process.platform === 'win32' && safeStorage.isEncryptionAvailable()) {
+    for (const file of [keysPath(), secretsPath()]) {
+      const saved = readJson<Record<string, string>>(file, {});
+      let changed = false;
+      for (const [name, v] of Object.entries(saved ?? {})) {
+        if (typeof v !== 'string' || !v.startsWith('plain:')) continue;
+        saved[name] = protectSecret(v.slice(6));
+        changed = true;
+      }
+      if (changed) writeJson(file, saved);
+    }
+  }
   ipcMain.on('p2d:httpStart', (e, id: unknown, url: unknown, init: unknown) => {
     if (typeof id === 'string' && typeof url === 'string') startHttp(e.sender, id, url, (init ?? {}) as HttpInit);
   });

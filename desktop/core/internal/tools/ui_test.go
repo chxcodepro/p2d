@@ -50,6 +50,12 @@ func TestUIRestoreFollowsPermissions(t *testing.T) {
 		})
 	}
 
+	got = nil
+	r.Call(context.Background(), perm.Permissions{Level: perm.Full, Screen: true, Input: true}, "ui_tree", json.RawMessage(`{"quick":true}`))
+	if got == nil || !got.Quick || got.Restore {
+		t.Fatalf("快速读屏不应还原窗口：%+v", got)
+	}
+
 	// 不经过 Registry.Call（ctx 里没有权限）时按不允许处理
 	got = nil
 	if _, err := uiTree(context.Background(), json.RawMessage(`{}`)); err != nil || got == nil || got.Restore {

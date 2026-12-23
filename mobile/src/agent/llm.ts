@@ -1,4 +1,5 @@
-// OpenAI 协议（Chat Completions）客户端：流式输出 + 工具调用。
+// 多协议流式客户端。
+import { auth, nativeRequest, NativeStream, root, type Protocol } from './protocols';
 // 不依赖 React Native，fetch 可注入（App 中使用 expo/fetch 以支持流式读取，测试中使用 Node 的 fetch）。
 
 export type ChatRole = 'system' | 'user' | 'assistant' | 'tool';
@@ -7,12 +8,16 @@ export type ContentPart =
   { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string; detail?: 'low' | 'high' | 'auto' } };
 
 export interface ToolCall {
+  thoughtSignature?: string;
   id: string;
   type: 'function';
   function: { name: string; arguments: string };
 }
 
 export interface ChatMessage {
+  nativeProtocol?: Protocol;
+  nativeModel?: string;
+  nativeReasoning?: Record<string, unknown>[];
   role: ChatRole;
   content: string | ContentPart[] | null;
   tool_calls?: ToolCall[];
@@ -27,6 +32,7 @@ export interface ToolSpec {
 }
 
 export interface LlmConfig {
+  protocol?: Protocol;
   baseUrl: string;
   apiKey: string;
   model: string;
@@ -133,14 +139,14 @@ async function send(fetchImpl: FetchLike, url: string, init: Parameters<FetchLik
 }
 
 function endpoint(baseUrl: string, path: string): string {
-  return baseUrl.replace(/\/+$/, '') + path;
+  return root(baseUrl) + path;
 }
 
 function headers(cfg: LlmConfig): Record<string, string> {
   return {
     'Content-Type': 'application/json',
     Accept: 'text/event-stream, application/json',
-    Authorization: `Bearer ${cfg.apiKey}`,
+    ...auth(cfg),
   };
 }
 
@@ -197,12 +203,12 @@ function listedWindow(m: Record<string, unknown>): number | undefined {
 export async function listModelsDetailed(cfg: Omit<LlmConfig, 'model'>, fetchImpl: FetchLike, signal?: AbortSignal): Promise<ListedModels> {
   const res = await send(fetchImpl, endpoint(cfg.baseUrl, '/models'), {
     method: 'GET',
-    headers: { Authorization: `Bearer ${cfg.apiKey}`, Accept: 'application/json' },
+    headers: { ...auth(cfg), Accept: 'application/json' },
     signal,
   });
   if (!res.ok) throw await errorFrom(res);
   const j = JSON.parse(await res.text());
-  const data: Record<string, unknown>[] = Array.isArray(j?.data) ? j.data : Array.isArray(j) ? j : [];
+  const data: Record<string, unknown>[] = Array.isArray(j?.models) ? j.models.map((x: any) => ({ ...x, id: x.name?.replace(/^models\//, ''), context_window: x.inputTokenLimit })) : Array.isArray(j?.data) ? j.data : Array.isArray(j) ? j : [];
   const ids: string[] = [];
   const windows: Record<string, number> = {};
   for (const m of data) {
@@ -282,9 +288,9 @@ class Accumulator {
 /** 准备发给接口的消息：默认去掉 reasoning_content（部分接口收到会报 400） */
 function wireMessages(messages: ChatMessage[], keepReasoning: boolean): ChatMessage[] {
   return messages.map((m) => {
-    if (m.reasoning_content === undefined) return m;
-    if (keepReasoning && m.role === 'assistant') return m;
-    const { reasoning_content: _r, ...rest } = m;
+    const { nativeProtocol: _p, nativeModel: _m, nativeReasoning: _n, ...rest } = m;
+    if (!keepReasoning || m.role !== 'assistant') delete rest.reasoning_content;
+    if (rest.tool_calls) rest.tool_calls = rest.tool_calls.map(({ id, type, function: fn }) => ({ id, type, function: fn }));
     return rest;
   });
 }
@@ -342,20 +348,35 @@ async function chatOnce(
   if (opts.tools?.length) body.tools = opts.tools;
   if (opts.temperature !== undefined) body.temperature = opts.temperature;
 
+  const native = cfg.protocol && cfg.protocol !== 'chat' ? nativeRequest(cfg, messages, opts) : null;
+  if (native && flags.dropEffort && 'reasoning' in native.body) delete native.body.reasoning;
   const startAt = Date.now();
-  const res = await send(fetchImpl, endpoint(cfg.baseUrl, '/chat/completions'), {
+  const res = await send(fetchImpl, native?.url ?? endpoint(cfg.baseUrl, '/chat/completions'), {
     method: 'POST',
     headers: headers(cfg),
-    body: JSON.stringify(body),
+    body: JSON.stringify(native?.body ?? body),
     signal: opts.signal,
   });
   if (!res.ok) throw await errorFrom(res);
 
-  const acc = new Accumulator(cb);
+  const sink = new Accumulator(cb);
+  const adapter = native ? new NativeStream(cfg.protocol!, (j) => sink.apply(j)) : null;
+  const acc = adapter ?? sink;
+  const finish = () => {
+    adapter?.checkComplete();
+    const result = sink.result(startAt);
+    if (adapter && result.message.tool_calls?.length) {
+      result.message.nativeModel = cfg.model;
+      result.message.nativeProtocol = cfg.protocol;
+      if (adapter.reasoning.length) result.message.nativeReasoning = adapter.reasoning;
+      adapter.signatures.forEach((sig, i) => { if (result.message.tool_calls?.[i]) result.message.tool_calls[i].thoughtSignature = sig; });
+    }
+    return result;
+  };
   if (!res.body) {
     // 不支持流式读取的环境：整体解析
     parseSseText(await res.text(), acc);
-    return acc.result(startAt);
+    return finish();
   }
 
   const reader = res.body.getReader();
@@ -384,15 +405,16 @@ async function chatOnce(
     // 服务端忽略了 stream 参数，返回了普通 JSON
     try {
       acc.apply(JSON.parse(raw));
-    } catch {
+    } catch (e) {
+      if (!(e instanceof SyntaxError)) throw e;
       throw new LlmError(res.status, '无法解析模型返回的数据');
     }
   }
-  return acc.result(startAt);
+  return finish();
 }
 
 /** 处理一行 SSE，返回是否为 SSE 数据行 */
-function handleSseLine(line: string, acc: Accumulator): boolean {
+function handleSseLine(line: string, acc: Pick<Accumulator, 'apply'>): boolean {
   if (!line.startsWith('data:')) return false;
   const data = line.slice(5).trim();
   if (!data || data === '[DONE]') return true;
@@ -400,7 +422,8 @@ function handleSseLine(line: string, acc: Accumulator): boolean {
   try {
     j = JSON.parse(data);
   } catch {
-    return true; // 忽略不完整的行
+    if (acc instanceof NativeStream) throw new Error('模型响应数据损坏，已停止执行');
+    return true; // 兼容旧版 Chat 渠道的非 JSON 心跳
   }
   if (j?.error) {
     throw new LlmError(500, `模型返回错误：${j.error.message ?? JSON.stringify(j.error)}`);
@@ -409,7 +432,7 @@ function handleSseLine(line: string, acc: Accumulator): boolean {
   return true;
 }
 
-function parseSseText(text: string, acc: Accumulator): void {
+function parseSseText(text: string, acc: Pick<Accumulator, 'apply'>): void {
   let sse = false;
   for (const line of text.split('\n')) {
     if (handleSseLine(line.replace(/\r$/, ''), acc)) sse = true;

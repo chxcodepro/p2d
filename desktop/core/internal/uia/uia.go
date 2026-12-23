@@ -17,6 +17,7 @@ type Params struct {
 	Action string // act 的动作：click / set_value / focus / toggle / expand / collapse
 	Value  string // set_value 的内容
 	Max    int    // 最多列出的元素数
+	Quick  bool   // 操作后快速回读，限制耗时且不还原最小化窗口
 	Depth  int    // 最大遍历深度
 
 	// Restore 允许还原最小化的窗口（会改变用户的桌面，只能在有操作界面的权限时设置）

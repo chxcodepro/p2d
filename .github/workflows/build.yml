@@ -1,4 +1,4 @@
-# 构建全部可执行文件：电脑端核心（7 个平台）、手机端 APK 和 iOS App（未签名）、电脑端（Windows x64/ia32 安装程序；
+# 构建全部可执行文件：电脑端核心（7 个平台）、手机端 APK 和 iOS App（未签名）、电脑端（Windows x64/ia32 安装程序和完整便携包；
 # Linux x64/arm64 的 AppImage，以及 x64/arm64 的 deb 和 tar.gz；Mac Intel / Apple 芯片的 dmg）。
 # Mac 版 Core 要调用系统框架（cgo），在 macOS 机器上编译；没有苹果开发者账号，Mac 版只做本地签名（ad-hoc），iOS 版不签名。
 # - 每次推送 / PR：测试并构建，产物在 Actions 页面的 Artifacts 里下载（保留 14 天）。
@@ -196,6 +196,7 @@ jobs:
         run: |
           npm run typecheck
           npm test
+          node_modules/.bin/tsx --test ../desktop/app/tests/windows.test.ts
       - name: 写入版本号和更新地址
         # versionName 用构建版本号（手机「设置 → 关于」显示）；versionCode 用构建序号，保证新包能覆盖安装旧包。
         # updateRepo 是检查更新查询的仓库（GitHub Actions 自带的 GITHUB_REPOSITORY），不写死在代码里。
@@ -290,9 +291,26 @@ jobs:
       - name: 类型检查
         working-directory: desktop/app
         run: npm run typecheck
+      - name: 检查 Windows 安装包编译器
+        if: matrix.target == 'win'
+        shell: pwsh
+        run: |
+          $compiler = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (!$compiler) {
+            $compiler = Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe", "$env:ProgramFiles\Inno Setup *\ISCC.exe" -ErrorAction SilentlyContinue |
+              Sort-Object FullName -Descending | Select-Object -First 1
+          }
+          if (!$compiler) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE) { throw "Inno Setup 安装失败" }
+          }
       - name: 打包
         working-directory: desktop/app
         run: npm run dist:${{ matrix.target }} -- --publish never
+      - name: Windows 免安装包
+        if: matrix.target == 'win'
+        working-directory: desktop/app
+        run: node scripts/portable.mjs
       - name: 打 deb 包（x64、arm64）
         if: matrix.target == 'linux'
         run: bash scripts/package-linux.sh "${{ needs.version.outputs.version }}"
@@ -301,6 +319,7 @@ jobs:
           name: desktop-${{ matrix.target }}
           path: |
             desktop/app/release/*.exe
+            desktop/app/release/*-portable.zip
             desktop/app/release/*.AppImage
             desktop/app/release/*.deb
             desktop/app/release/*.tar.gz

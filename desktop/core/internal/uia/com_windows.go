@@ -103,6 +103,7 @@ const (
 	elemHasKeyboardFocus     = 26
 	elemIsEnabled            = 28
 	elemClassName            = 30
+	elemIsPassword           = 35
 	elemNativeWindowHandle   = 36
 	elemIsOffscreen          = 38
 	elemBoundingRectangle    = 43

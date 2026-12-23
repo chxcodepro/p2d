@@ -3,6 +3,7 @@
 // 仓库地址不写死在代码里：CI 打包时把 GITHUB_REPOSITORY 写进 package.json 的 p2d.updateRepo，
 // 本地打包没有这个字段，检查更新会提示「这个版本没有配置更新地址」。
 // 不能上网的电脑检查会失败，自动检查失败时不打扰用户。
+import { portable } from './portable';
 import { app, net } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -141,9 +142,9 @@ export async function checkUpdate(quiet = false): Promise<UpdateInfo> {
     const rel = body as GhRelease;
     const latest = rel.tag_name.replace(/^v/i, '');
     if (compareVersions(latest, current) <= 0) return set({ state: 'latest', current, latest });
-    const suffixes = assetSuffixes(process.platform, process.arch, !!process.env.APPIMAGE);
+    const suffixes = portable ? ['-win-' + process.arch + '-portable.zip'] : assetSuffixes(process.platform, process.arch, !!process.env.APPIMAGE);
     const asset = rel.assets?.find((a) => suffixes.some((x) => a.name.endsWith(x)));
-    return set({ state: 'available', current, latest, url: asset?.browser_download_url, page: rel.html_url, file: asset?.name, hint: installHint() });
+    return set({ state: 'available', current, latest, url: asset?.browser_download_url, page: rel.html_url, file: asset?.name, hint: portable ? '下载便携版，退出后解压到原目录并保留 data 文件夹' : installHint() });
   } catch (e) {
     if (quiet) return set(prev);
     const msg = e instanceof Error ? e.message : String(e);
